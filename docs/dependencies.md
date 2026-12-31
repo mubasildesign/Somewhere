@@ -16,4 +16,4 @@ Versions resolved on this machine (macOS, Rust 1.97.1, Node 24). No paid librari
 | Phosphor Icons | bold | Icon set |
 | Outfit, Instrument Serif, Geist Mono | fontsource | UI, headings, keystrokes |
 
-The world view is a Three.js canvas. macOS thumbnails come from Quick Look. Still deferred: FTS5, file watching, security-scoped bookmarks, and a global shortcut.
+The board is a flat Three.js canvas. macOS thumbnails come from Quick Look. Still deferred: FTS5, file watching, security-scoped bookmarks, and a global shortcut.
