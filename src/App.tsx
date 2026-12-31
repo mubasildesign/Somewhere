@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { ToastHost } from "./components/toast";
-import { createWorld, listWorlds, StoreError } from "./domain/api";
+import { activeWorld, createWorld, listWorlds, setActiveWorld, StoreError } from "./domain/api";
 import { Board } from "./features/board/Board";
 
 const CANVAS_KEY = "somewhere.canvasId";
@@ -15,12 +15,15 @@ export default function App() {
       try {
         const worlds = await listWorlds();
         const live = worlds.filter((world) => !world.archivedAt && world.name !== "Lisbon, March");
+        const stored = await activeWorld();
         const remembered = localStorage.getItem(CANVAS_KEY);
-        const saved = live.find((world) => world.id === remembered);
-        const richest = [...live].sort((a, b) => b.placementCount - a.placementCount)[0];
+        const saved =
+          live.find((world) => world.id === stored) ??
+          live.find((world) => world.id === remembered) ??
+          (live.length === 1 ? live[0] : undefined) ??
+          [...live].sort((a, b) => b.placementCount - a.placementCount).find((world) => world.placementCount > 0);
         const id =
           saved?.id ??
-          (richest && richest.placementCount > 0 ? richest.id : null) ??
           (await createWorld({
             name: "Canvas",
             camera: { x: 0, y: 0, zoom: 1.15 },
@@ -28,6 +31,7 @@ export default function App() {
             objects: [],
             placements: [],
           }));
+        await setActiveWorld(id);
         localStorage.setItem(CANVAS_KEY, id);
         if (!stop) setWorldId(id);
       } catch (reason) {

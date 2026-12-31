@@ -76,10 +76,11 @@ interface Doc {
   cameras: Record<string, Camera>;
   events: EventRow[];
   nextEvent: number;
+  activeWorldId: string | null;
 }
 
 function emptyDoc(): Doc {
-  return { worlds: [], zones: [], objects: [], placements: [], cameras: {}, events: [], nextEvent: 1 };
+  return { worlds: [], zones: [], objects: [], placements: [], cameras: {}, events: [], nextEvent: 1, activeWorldId: null };
 }
 
 function load(): Doc {
@@ -412,6 +413,13 @@ function dispatch(doc: Doc, command: string, args: Record<string, unknown>): unk
       return { engine: "browser", path: null };
     case "list_worlds":
       return doc.worlds.map((world) => summary(doc, world.id));
+    case "active_world":
+      return doc.activeWorldId;
+    case "set_active_world": {
+      requireWorld(doc, String(args.worldId));
+      doc.activeWorldId = String(args.worldId);
+      return null;
+    }
     case "create_world":
       return createWorld(doc, args.world as NewWorld);
     case "get_world":
@@ -568,7 +576,10 @@ function dispatch(doc: Doc, command: string, args: Record<string, unknown>): unk
       return null;
     }
     case "file_thumbnail":
+    case "peek_thumbnail":
       return "";
+    case "list_place":
+      return [];
     case "import_references":
       throw new StoreError("desktop", "Dropping files from Finder runs in the Somewhere window. This preview can capture notes and links.");
     case "relink_reference":
@@ -735,11 +746,23 @@ function dispatch(doc: Doc, command: string, args: Record<string, unknown>): unk
       });
       return id;
     }
-    case "move_zone": {
+    case "move_zone":
+    case "move_section": {
       const zone = doc.zones.find((item) => item.id === args.zoneId);
       if (!zone) throw new StoreError("not_found", "That section is no longer on the canvas.");
       zone.x = Number(args.x);
       zone.y = Number(args.y);
+      const moves = (args.moves as PlacementMove[] | undefined) ?? [];
+      for (const movement of moves) {
+        const placement = doc.placements.find((item) => item.id === movement.id);
+        if (!placement) continue;
+        placement.x = movement.x;
+        placement.y = movement.y;
+        placement.width = movement.width;
+        placement.height = movement.height;
+        placement.z = movement.z;
+        placement.zoneId = movement.zoneId;
+      }
       return null;
     }
     case "delete_zone": {

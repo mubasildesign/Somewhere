@@ -1,5 +1,4 @@
 import * as THREE from "three";
-import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import type { DeskObject, Placement, WorldGraph, Zone } from "../../domain/types";
 
 const UNIT = 100;
@@ -29,123 +28,20 @@ export function pieceOf(object: DeskObject): Piece {
   return "card";
 }
 
-function localTop(object: DeskObject): number {
-  const piece = pieceOf(object);
-  if (piece === "desk") return 0.78;
-  if (piece === "table") return 0.7;
-  if (piece === "cupboard") return 1.52;
-  if (piece === "shelf") return 1.15;
-  if (piece === "chair") return 0.46;
-  if (piece === "monitor") return 0.55;
-  if (piece === "photo" || piece === "sticker") return 0.03;
-  return 0;
-}
-
-function contains(placement: Placement, rotation: number, px: number, py: number): boolean {
-  const cx = placement.x + placement.width / 2;
-  const cy = placement.y + placement.height / 2;
-  const dx = px - cx;
-  const dy = py - cy;
-  const c = Math.cos(-rotation);
-  const s = Math.sin(-rotation);
-  const lx = dx * c - dy * s;
-  const ly = dx * s + dy * c;
-  return Math.abs(lx) <= placement.width / 2 && Math.abs(ly) <= placement.height / 2;
-}
-
-function wood(color: number) {
-  return new THREE.MeshStandardMaterial({ color, roughness: 0.78, metalness: 0.02 });
-}
-
-function box(w: number, h: number, d: number, material: THREE.Material, x: number, y: number, z: number) {
-  const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), material);
-  mesh.position.set(x, y, z);
-  mesh.castShadow = true;
-  mesh.receiveShadow = true;
-  return mesh;
-}
-
-function furniture(piece: Built, w: number, d: number) {
-  const group = new THREE.Group();
-  if (piece === "shelf") {
-    const oak = wood(0xc4a574);
-    const board = wood(0xd7c4a3);
-    group.add(box(0.08, 1.25, d, oak, -w / 2 + 0.04, 0.62, 0));
-    group.add(box(0.08, 1.25, d, oak, w / 2 - 0.04, 0.62, 0));
-    group.add(box(w, 0.05, d, board, 0, 0.28, 0));
-    group.add(box(w, 0.05, d, board, 0, 0.7, 0));
-    group.add(box(w, 0.05, d, board, 0, 1.12, 0));
-    return group;
-  }
-  if (piece === "chair") {
-    const oak = wood(0xb08968);
-    const seat = wood(0xd2b48a);
-    group.add(box(w * 0.86, 0.07, d * 0.86, seat, 0, 0.42, 0));
-    group.add(box(w * 0.86, 0.55, 0.07, oak, 0, 0.72, -d * 0.38));
-    for (const x of [-w * 0.34, w * 0.34]) {
-      for (const z of [-d * 0.34, d * 0.34]) group.add(box(0.06, 0.4, 0.06, oak, x, 0.2, z));
-    }
-    return group;
-  }
-  if (piece === "lamp") {
-    const metal = wood(0x8d8a84);
-    const shade = new THREE.MeshStandardMaterial({ color: 0xf4efe4, roughness: 0.7 });
-    group.add(box(0.08, 0.9, 0.08, metal, 0, 0.45, 0));
-    group.add(box(0.42, 0.22, 0.42, shade, 0, 1.0, 0));
-    return group;
-  }
-  if (piece === "plant") {
-    const pot = wood(0xc47b5a);
-    const leaf = new THREE.MeshStandardMaterial({ color: 0x3f7d4e, roughness: 0.8 });
-    group.add(box(0.36, 0.28, 0.36, pot, 0, 0.14, 0));
-    const ball = new THREE.Mesh(new THREE.SphereGeometry(0.28, 18, 14), leaf);
-    ball.position.y = 0.52;
-    ball.castShadow = true;
-    group.add(ball);
-    return group;
-  }
-  if (piece === "monitor") {
-    const body = wood(0x2f3437);
-    const stand = wood(0x8a8680);
-    group.add(box(0.12, 0.28, 0.12, stand, 0, 0.14, 0));
-    group.add(box(0.36, 0.03, 0.22, stand, 0, 0.02, 0));
-    group.add(box(w * 0.92, 0.5, 0.05, body, 0, 0.52, 0));
-    return group;
-  }
-  if (piece === "cupboard") {
-    const body = wood(0xc4b5a0);
-    const door = wood(0xd5c7b2);
-    const handle = wood(0x6d5c4d);
-    group.add(box(w, 1.4, d, body, 0, 0.78, 0));
-    group.add(box(w * 0.46, 1.22, 0.03, door, -w * 0.24, 0.8, d / 2 + 0.01));
-    group.add(box(w * 0.46, 1.22, 0.03, door, w * 0.24, 0.8, d / 2 + 0.01));
-    group.add(box(0.04, 0.16, 0.03, handle, -0.08, 0.8, d / 2 + 0.03));
-    group.add(box(0.04, 0.16, 0.03, handle, 0.08, 0.8, d / 2 + 0.03));
-    return group;
-  }
-  const topH = piece === "desk" ? 0.08 : 0.05;
-  const legH = piece === "desk" ? 0.7 : 0.65;
-  const top = wood(piece === "desk" ? 0xd2b48a : 0xe4d5c1);
-  const leg = wood(0x6b5344);
-  group.add(box(w, topH, d, top, 0, legH + topH / 2, 0));
-  const insetX = w / 2 - 0.12;
-  const insetZ = d / 2 - 0.12;
-  for (const x of [-insetX, insetX]) {
-    for (const z of [-insetZ, insetZ]) {
-      group.add(box(0.07, legH, 0.07, leg, x, legH / 2, z));
-    }
-  }
-  return group;
-}
-
 function stickerMesh(w: number, d: number) {
   const group = new THREE.Group();
-  const face = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, metalness: 0 });
+  const face = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    alphaTest: 0.04,
+    depthWrite: false,
+  });
   face.name = "face";
   const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, d), face);
+  mesh.name = "face";
   mesh.rotation.x = -Math.PI / 2;
   mesh.position.y = 0.03;
-  mesh.receiveShadow = true;
+  mesh.renderOrder = 2;
   group.add(mesh);
   return group;
 }
@@ -204,29 +100,29 @@ function sectionLabel(text: string) {
   return sprite;
 }
 
-function sheet(w: number, d: number) {
-  const group = new THREE.Group();
-  const edge = new THREE.MeshStandardMaterial({ color: 0xf3f1ec, roughness: 0.92 });
-  const face = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9 });
-  face.name = "face";
-  const thick = 0.02;
-  const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, thick, d), [edge, edge, face, edge, edge, edge]);
-  mesh.castShadow = true;
-  mesh.receiveShadow = true;
-  mesh.position.y = thick / 2;
-  group.add(mesh);
-  return group;
-}
-
-function faceTexture(title: string, label: string, image: CanvasImageSource | null, missing: boolean, bleed: boolean) {
-  const drawn = textureFromCard(title, label, image, missing, bleed);
+function faceTexture(
+  title: string,
+  label: string,
+  image: CanvasImageSource | null,
+  missing: boolean,
+  width: number,
+  height: number,
+) {
+  const drawn = textureFromCard(title, label, image, missing, width, height);
   if (drawn || !image) return drawn;
-  return textureFromCard(title, label, null, missing, false);
+  return textureFromCard(title, label, null, missing, width, height);
 }
 
-function textureFromCard(title: string, label: string, image: CanvasImageSource | null, missing: boolean, bleed: boolean) {
+function textureFromCard(
+  title: string,
+  label: string,
+  image: CanvasImageSource | null,
+  missing: boolean,
+  width: number,
+  height: number,
+) {
   try {
-    const canvas = drawCard(title, label, image, missing, bleed);
+    const canvas = drawFinderThumb(title, label, image, missing, width, height);
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
     if (!ctx) return null;
     const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
@@ -243,41 +139,108 @@ function textureFromCard(title: string, label: string, image: CanvasImageSource 
   }
 }
 
-function drawCard(title: string, label: string, image: CanvasImageSource | null, missing: boolean, bleed: boolean) {
+function rounded(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.arcTo(x + w, y, x + w, y + h, radius);
+  ctx.arcTo(x + w, y + h, x, y + h, radius);
+  ctx.arcTo(x, y + h, x, y, radius);
+  ctx.arcTo(x, y, x + w, y, radius);
+  ctx.closePath();
+}
+
+function middleEllipsis(ctx: CanvasRenderingContext2D, text: string, maxWidth: number) {
+  if (ctx.measureText(text).width <= maxWidth) return text;
+  const ellipsis = "…";
+  let start = Math.ceil(text.length / 2);
+  let end = Math.floor(text.length / 2);
+  while (start > 1 && end < text.length - 1) {
+    const next = `${text.slice(0, start - 1)}${ellipsis}${text.slice(end + 1)}`;
+    if (ctx.measureText(next).width <= maxWidth) return next;
+    start -= 1;
+    end += 1;
+  }
+  return ellipsis;
+}
+
+function drawFinderThumb(
+  title: string,
+  label: string,
+  image: CanvasImageSource | null,
+  missing: boolean,
+  width: number,
+  height: number,
+) {
   const canvas = document.createElement("canvas");
+  const aspect = Math.max(height, 1) / Math.max(width, 1);
   canvas.width = 640;
-  canvas.height = bleed ? 480 : 800;
+  canvas.height = Math.max(420, Math.round(640 * aspect));
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
   if (!ctx) return canvas;
-  ctx.fillStyle = bleed ? "#ffffff" : missing ? "#fdebec" : "#fbfbfa";
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  const frame = bleed ? { x: 36, y: 36, w: 568, h: 408 } : { x: 28, y: 28, w: 584, h: 560 };
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  const pad = Math.round(canvas.width * 0.06);
+  const nameSize = Math.max(28, Math.round(canvas.width * 0.078));
+  const nameBand = Math.round(nameSize * 1.8);
+  const box = {
+    x: pad,
+    y: pad,
+    w: canvas.width - pad * 2,
+    h: canvas.height - nameBand - pad,
+  };
+
+  ctx.save();
+  ctx.globalAlpha = missing ? 0.45 : 1;
+  let thumbBottom = box.y + box.h;
   if (image) {
     const source = image as HTMLImageElement;
-    const sw = "videoWidth" in image && image.videoWidth ? image.videoWidth : source.naturalWidth || frame.w;
-    const sh = "videoHeight" in image && image.videoHeight ? image.videoHeight : source.naturalHeight || frame.h;
-    const scale = Math.max(frame.w / sw, frame.h / sh);
+    const sw = "videoWidth" in image && image.videoWidth ? image.videoWidth : source.naturalWidth || box.w;
+    const sh = "videoHeight" in image && image.videoHeight ? image.videoHeight : source.naturalHeight || box.h;
+    const scale = Math.min(box.w / sw, box.h / sh);
     const dw = sw * scale;
     const dh = sh * scale;
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(frame.x, frame.y, frame.w, frame.h);
-    ctx.clip();
-    ctx.drawImage(image, frame.x + (frame.w - dw) / 2, frame.y + (frame.h - dh) / 2, dw, dh);
-    ctx.restore();
+    const dx = box.x + (box.w - dw) / 2;
+    const dy = box.y + box.h - dh;
+    thumbBottom = dy + dh;
+    ctx.shadowColor = "rgba(0, 0, 0, 0.18)";
+    ctx.shadowBlur = 14;
+    ctx.shadowOffsetY = 4;
+    ctx.drawImage(image, dx, dy, dw, dh);
+    ctx.shadowColor = "transparent";
   } else {
-    ctx.strokeStyle = missing ? "#9f2f2d" : "#d9d3c8";
-    ctx.lineWidth = 4;
-    ctx.strokeRect(frame.x + 8, frame.y + 8, frame.w - 16, frame.h - 16);
+    const iconW = Math.min(box.w * 0.62, box.h * 0.72);
+    const iconH = iconW * 1.22;
+    const ix = box.x + (box.w - iconW) / 2;
+    const iy = box.y + box.h - iconH;
+    thumbBottom = iy + iconH;
+    ctx.shadowColor = "rgba(0, 0, 0, 0.16)";
+    ctx.shadowBlur = 16;
+    ctx.shadowOffsetY = 5;
+    ctx.fillStyle = missing ? "#f4d6d4" : "#f4f4f5";
+    rounded(ctx, ix, iy, iconW, iconH, 18);
+    ctx.fill();
+    ctx.shadowColor = "transparent";
+    ctx.strokeStyle = missing ? "#c45c58" : "#d0d0d4";
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.fillStyle = missing ? "#9f2f2d" : "#3a3a3c";
+    ctx.font = `600 ${Math.round(iconW * 0.22)}px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText((missing ? "Missing" : label).slice(0, 8), ix + iconW / 2, iy + iconH / 2, iconW - 24);
   }
-  if (!bleed) {
-    ctx.fillStyle = missing ? "#9f2f2d" : "#2f3437";
-    ctx.font = "600 42px Outfit, Helvetica Neue, sans-serif";
-    ctx.fillText(title.slice(0, 28), 36, 680, 560);
-    ctx.fillStyle = "#5c5955";
-    ctx.font = "500 28px Outfit, Helvetica Neue, sans-serif";
-    ctx.fillText(label.slice(0, 32), 36, 736, 560);
-  }
+  ctx.restore();
+
+  ctx.fillStyle = missing ? "#9f2f2d" : "#1d1d1f";
+  ctx.font = `500 ${nameSize}px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(
+    middleEllipsis(ctx, title, canvas.width - pad * 2),
+    canvas.width / 2,
+    Math.min(canvas.height - nameSize * 0.7, thumbBottom + nameSize * 0.85),
+  );
   return canvas;
 }
 
@@ -285,7 +248,7 @@ export class BoardEngine {
   readonly canvas: HTMLCanvasElement;
   private renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
-  private camera = new THREE.PerspectiveCamera(38, 1, 0.1, 400);
+  private camera = new THREE.OrthographicCamera(-9, 9, 9, -9, 0.1, 400);
   private raycaster = new THREE.Raycaster();
   private pointer = new THREE.Vector2();
   private plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
@@ -298,17 +261,15 @@ export class BoardEngine {
   private byId = new Map<string, THREE.Group>();
   private placements = new Map<string, Placement>();
   private objects = new Map<string, DeskObject>();
-  private loader = new GLTFLoader();
   private frame = 0;
-  target = new THREE.Vector3(4, 0, 3);
+  target = new THREE.Vector3(0, 0, 0);
   zoom = 1;
-  yaw = 0;
-  pitch = 1.28;
   private selected: string | null = null;
   private zoneSelected: string | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
+    this.camera.up.set(0, 0, -1);
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
     this.renderer.setClearColor(0xffffff, 1);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -342,8 +303,7 @@ export class BoardEngine {
     const height = this.canvas.clientHeight || 1;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(width, height, false);
-    this.camera.aspect = width / height;
-    this.camera.updateProjectionMatrix();
+    this.frameCamera();
   }
 
   setTarget(x: number, z: number) {
@@ -360,21 +320,40 @@ export class BoardEngine {
     this.frameCamera();
   }
 
-  orbit(dx: number, dy: number) {
-    this.yaw -= dx * 0.006;
-    this.pitch = Math.min(1.42, Math.max(0.62, this.pitch - dy * 0.005));
-    this.frameCamera();
+  boardToScreen(x: number, y: number) {
+    const rect = this.canvas.getBoundingClientRect();
+    const point = new THREE.Vector3(x / UNIT, 0.02, y / UNIT);
+    point.project(this.camera);
+    return {
+      x: (point.x * 0.5 + 0.5) * rect.width,
+      y: (-point.y * 0.5 + 0.5) * rect.height,
+    };
   }
 
-  setView(yaw: number, pitch: number) {
-    this.yaw = yaw;
-    this.pitch = Math.min(1.42, Math.max(0.62, pitch));
-    this.frameCamera();
+  viewCenter() {
+    const rect = this.canvas.getBoundingClientRect();
+    return this.ground(rect.left + rect.width / 2, rect.top + rect.height / 2) ?? { x: this.target.x * UNIT, y: this.target.z * UNIT };
   }
 
   setCanvasColor(color: string) {
     this.renderer.setClearColor(color, 1);
     this.floorMat.color.set(color);
+  }
+
+  topView() {
+    this.frameCamera();
+  }
+
+  inView(id: string) {
+    const placement = this.placements.get(id);
+    if (!placement) return false;
+    const point = new THREE.Vector3(
+      (placement.x + placement.width / 2) / UNIT,
+      0.03,
+      (placement.y + placement.height / 2) / UNIT,
+    );
+    point.project(this.camera);
+    return point.x > -0.82 && point.x < 0.82 && point.y > -0.82 && point.y < 0.82 && point.z < 1;
   }
 
   focus(id: string) {
@@ -417,6 +396,34 @@ export class BoardEngine {
     this.place(id);
   }
 
+  resizePlacement(id: string, x: number, y: number, width: number, height: number) {
+    const placement = this.placements.get(id);
+    if (!placement) return;
+    placement.x = x;
+    placement.y = y;
+    placement.width = width;
+    placement.height = height;
+    this.place(id);
+    if (this.selected === id) this.select(id);
+  }
+
+  pickCorner(clientX: number, clientY: number): { id: string; corner: "nw" | "ne" | "sw" | "se" } | null {
+    this.aim(clientX, clientY);
+    const hits = this.raycaster.intersectObjects(this.root.children, true);
+    for (const hit of hits) {
+      let node: THREE.Object3D | null = hit.object;
+      while (node) {
+        const corner = node.userData.corner;
+        const id = node.userData.placementId;
+        if ((corner === "nw" || corner === "ne" || corner === "sw" || corner === "se") && typeof id === "string") {
+          return { id, corner };
+        }
+        node = node.parent;
+      }
+    }
+    return null;
+  }
+
   turn(id: string, rotation: number) {
     const placement = this.placements.get(id);
     if (!placement) return;
@@ -428,80 +435,68 @@ export class BoardEngine {
 
   select(id: string | null) {
     this.selected = id;
-    for (const group of this.byId.values()) {
-      const ring = group.getObjectByName("ring");
-      if (ring) {
-        group.remove(ring);
-        if (ring instanceof THREE.Mesh) {
-          ring.geometry.dispose();
-          (ring.material as THREE.Material).dispose();
-        }
-      }
-    }
+    for (const group of this.byId.values()) this.clearSelect(group);
     if (!id) return;
     const group = this.byId.get(id);
     const placement = this.placements.get(id);
     if (!group || !placement) return;
-    const radius = Math.max(placement.width, placement.height) / UNIT / 2 + 0.16;
-    const ring = new THREE.Mesh(
-      new THREE.RingGeometry(radius - 0.04, radius, 64),
-      new THREE.MeshBasicMaterial({ color: 0x1f6c9f, side: THREE.DoubleSide, transparent: true, opacity: 0.9, depthTest: false }),
+    const w = Math.max(placement.width / UNIT, 0.4);
+    const d = Math.max(placement.height / UNIT, 0.3);
+    const plate = new THREE.Mesh(
+      new THREE.PlaneGeometry(w + 0.18, d + 0.18),
+      new THREE.MeshBasicMaterial({ color: 0x0a64d8, transparent: true, opacity: 0.16, depthWrite: false }),
     );
-    ring.name = "ring";
-    ring.rotation.x = -Math.PI / 2;
-    ring.position.y = 0.03;
-    ring.renderOrder = 3;
-    group.add(ring);
+    plate.name = "ring";
+    plate.rotation.x = -Math.PI / 2;
+    plate.position.y = 0.012;
+    plate.renderOrder = 1;
+    group.add(plate);
+    const corners = [
+      ["nw", -w / 2, -d / 2],
+      ["ne", w / 2, -d / 2],
+      ["sw", -w / 2, d / 2],
+      ["se", w / 2, d / 2],
+    ] as const;
+    const handleSize = 0.22 / Math.max(this.zoom, 0.45);
+    for (const [corner, x, z] of corners) {
+      const handle = new THREE.Mesh(
+        new THREE.BoxGeometry(handleSize, 0.08, handleSize),
+        new THREE.MeshBasicMaterial({ color: 0xffffff }),
+      );
+      const edge = new THREE.LineSegments(
+        new THREE.EdgesGeometry(new THREE.BoxGeometry(handleSize, 0.08, handleSize)),
+        new THREE.LineBasicMaterial({ color: 0x1a1a1a }),
+      );
+      handle.add(edge);
+      handle.name = corner;
+      handle.position.set(x, 0.1, z);
+      handle.userData.corner = corner;
+      handle.userData.placementId = id;
+      handle.renderOrder = 4;
+      group.add(handle);
+    }
   }
 
-  setPreview(id: string, title: string, label: string, image: CanvasImageSource | null, missing: boolean, bleed: boolean) {
+  setPreview(id: string, title: string, label: string, image: CanvasImageSource | null, missing: boolean, _bleed = false) {
     const group = this.byId.get(id);
-    if (!group) return;
-    const faces: THREE.MeshStandardMaterial[] = [];
+    const placement = this.placements.get(id);
+    if (!group || !placement) return;
+    const faces: THREE.MeshBasicMaterial[] = [];
     group.traverse((child) => {
       if (!(child instanceof THREE.Mesh)) return;
       const list = Array.isArray(child.material) ? child.material : [child.material];
       for (const material of list) {
-        if (material.name === "face" && material instanceof THREE.MeshStandardMaterial) faces.push(material);
+        if (material.name === "face" && material instanceof THREE.MeshBasicMaterial) faces.push(material);
       }
     });
     const face = faces[0];
     if (!face) return;
-    const texture = faceTexture(title, label, image, missing, bleed);
+    const texture = faceTexture(title, label, image, missing, placement.width, placement.height);
     if (!texture) return;
     const previous = face.map;
     face.map = texture;
     face.needsUpdate = true;
     previous?.dispose();
-  }
-
-  loadModel(id: string, url: string) {
-    const group = this.byId.get(id);
-    const placement = this.placements.get(id);
-    if (!group || !placement || !url) return;
-    this.loader.load(url, (gltf) => {
-      if (this.byId.get(id) !== group) return;
-      const model = gltf.scene;
-      model.traverse((child) => {
-        if (child instanceof THREE.Mesh) {
-          child.castShadow = true;
-          child.receiveShadow = true;
-        }
-      });
-      const bounds = new THREE.Box3().setFromObject(model);
-      const size = bounds.getSize(new THREE.Vector3());
-      const span = Math.max(size.x, size.z, 0.001);
-      const fit = Math.max(placement.width, placement.height) / UNIT / span;
-      model.scale.setScalar(fit);
-      const fitted = new THREE.Box3().setFromObject(model);
-      const center = fitted.getCenter(new THREE.Vector3());
-      model.position.sub(center);
-      model.position.y -= fitted.min.y;
-      const old = group.getObjectByName("model");
-      if (old) group.remove(old);
-      model.name = "model";
-      group.add(model);
-    });
   }
 
   pick(clientX: number, clientY: number): string | null {
@@ -580,7 +575,7 @@ export class BoardEngine {
 
   fit(placements: Placement[]) {
     if (placements.length === 0) {
-      this.setTarget(2, 2);
+      this.setTarget(0, 0);
       this.setZoom(1);
       return;
     }
@@ -596,7 +591,7 @@ export class BoardEngine {
     }
     const span = Math.max(maxX - minX, maxY - minY) / UNIT;
     this.setTarget((minX + maxX) / 2 / UNIT, (minY + maxY) / 2 / UNIT);
-    this.setZoom(Math.min(2.4, Math.max(0.2, 7 / Math.max(span, 1))));
+    this.setZoom(Math.min(2.4, Math.max(0.45, 7 / Math.max(span, 1))));
   }
 
   dispose() {
@@ -609,14 +604,10 @@ export class BoardEngine {
     });
   }
 
-  private create(placement: Placement, object: DeskObject) {
-    const piece = pieceOf(object);
+  private create(placement: Placement, _object: DeskObject) {
     const w = Math.max(placement.width / UNIT, 0.4);
     const d = Math.max(placement.height / UNIT, 0.3);
-    if (isBuilt(piece)) return furniture(piece, w, d);
-    if (piece === "sticker") return stickerMesh(w, d);
-    if (piece === "model") return new THREE.Group();
-    return sheet(w, d);
+    return stickerMesh(w, d);
   }
 
   private place(id: string) {
@@ -625,27 +616,28 @@ export class BoardEngine {
     if (!placement || !group) return;
     const object = this.objects.get(placement.objectId);
     if (!object) return;
-    group.position.set((placement.x + placement.width / 2) / UNIT, this.baseY(placement, object), (placement.y + placement.height / 2) / UNIT);
+    const face = group.getObjectByName("face");
+    if (face instanceof THREE.Mesh) {
+      face.geometry.dispose();
+      face.geometry = new THREE.PlaneGeometry(Math.max(placement.width / UNIT, 0.4), Math.max(placement.height / UNIT, 0.3));
+    }
+    group.position.set((placement.x + placement.width / 2) / UNIT, 0.02, (placement.y + placement.height / 2) / UNIT);
     group.rotation.y = object.rotation || 0;
   }
 
-  private baseY(placement: Placement, object: DeskObject): number {
-    if (isBuilt(pieceOf(object))) return 0;
-    const cx = placement.x + placement.width / 2;
-    const cy = placement.y + placement.height / 2;
-    let y = 0;
-    for (const other of this.placements.values()) {
-      if (other.id === placement.id) continue;
-      const otherObject = this.objects.get(other.objectId);
-      if (!otherObject || localTop(otherObject) <= 0) continue;
-      const mine = pieceOf(object);
-      const theirs = pieceOf(otherObject);
-      if ((mine === "photo" || mine === "sticker") && (theirs === "photo" || theirs === "sticker")) continue;
-      if (!contains(other, otherObject.rotation || 0, cx, cy)) continue;
-      const shelf = (isBuilt(theirs) ? 0 : this.baseY(other, otherObject)) + localTop(otherObject);
-      y = Math.max(y, shelf);
+  private clearSelect(group: THREE.Group) {
+    for (const name of ["ring", "nw", "ne", "sw", "se"]) {
+      const node = group.getObjectByName(name);
+      if (!node) continue;
+      group.remove(node);
+      node.traverse((child) => {
+        if (child instanceof THREE.Mesh || child instanceof THREE.LineSegments) {
+          child.geometry.dispose();
+          const materials = Array.isArray(child.material) ? child.material : [child.material];
+          for (const material of materials) material.dispose();
+        }
+      });
     }
-    return y;
   }
 
   private markZone(id: string | null) {
@@ -665,14 +657,19 @@ export class BoardEngine {
   }
 
   private frameCamera() {
-    const radius = 18 / this.zoom;
-    const horizontal = Math.cos(this.pitch) * radius;
-    this.camera.position.set(
-      this.target.x + Math.sin(this.yaw) * horizontal,
-      Math.sin(this.pitch) * radius,
-      this.target.z + Math.cos(this.yaw) * horizontal,
-    );
+    const width = this.canvas.clientWidth || 1;
+    const height = this.canvas.clientHeight || 1;
+    const aspect = width / height;
+    const halfH = 9 / this.zoom;
+    this.camera.left = -halfH * aspect;
+    this.camera.right = halfH * aspect;
+    this.camera.top = halfH;
+    this.camera.bottom = -halfH;
+    this.camera.position.set(this.target.x, 24, this.target.z);
+    this.camera.up.set(0, 0, -1);
     this.camera.lookAt(this.target);
+    this.camera.updateProjectionMatrix();
+    this.camera.updateMatrixWorld();
     this.light.position.set(this.target.x + 8, 16, this.target.z + 5);
     this.light.target.position.copy(this.target);
     this.light.target.updateMatrixWorld();
@@ -685,10 +682,8 @@ export class BoardEngine {
       node.geometry.dispose();
       const list = Array.isArray(node.material) ? node.material : [node.material];
       for (const material of list) {
-        if (material.name === "face") {
-          material.map?.dispose();
-          material.dispose();
-        }
+        material.map?.dispose();
+        material.dispose();
       }
     });
   }

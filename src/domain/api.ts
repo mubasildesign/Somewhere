@@ -45,6 +45,8 @@ async function call<T>(command: string, args: Record<string, unknown> = {}): Pro
 }
 
 export const listWorlds = () => call<WorldSummary[]>("list_worlds");
+export const activeWorld = () => call<string | null>("active_world");
+export const setActiveWorld = (worldId: string) => call<void>("set_active_world", { worldId });
 export const createWorld = (world: NewWorld) => call<string>("create_world", { world });
 export const getWorld = (worldId: string) => call<WorldGraph>("get_world", { worldId });
 export const saveCamera = (worldId: string, camera: Camera) => call<void>("save_camera", { worldId, camera });
@@ -82,6 +84,8 @@ export const deleteZone = (zoneId: string) => call<void>("delete_zone", { zoneId
 export const placeShape = (worldId: string, label: string, x: number, y: number, width: number, height: number) =>
   call<string>("place_shape", { worldId, label, x, y, width, height });
 export const moveZone = (zoneId: string, x: number, y: number) => call<void>("move_zone", { zoneId, x, y });
+export const moveSection = (zoneId: string, x: number, y: number, moves: PlacementMove[]) =>
+  call<void>("move_section", { zoneId, x, y, moves });
 export const exportWorld = (worldId: string) => call<Manifest>("export_world", { worldId });
 export const importWorld = (manifest: Manifest) => call<string>("import_world", { manifest });
 export const storageInfo = () => call<StorageInfo>("storage_info");
@@ -99,6 +103,17 @@ export const placePiece = (
 ) => call<string>("place_piece", { worldId, kind, title, prop, path, x, y, width, height });
 export const setRotation = (objectId: string, rotation: number) => call<void>("set_rotation", { objectId, rotation });
 export const fileThumbnail = (path: string) => call<string>("file_thumbnail", { path });
+
+export type PlaceName = "desktop" | "documents" | "downloads";
+
+export interface PlaceEntry {
+  name: string;
+  path: string;
+  kind: string;
+}
+
+export const listPlace = (place: PlaceName) => call<PlaceEntry[]>("list_place", { place });
+export const peekThumbnail = (path: string) => call<string>("peek_thumbnail", { path });
 
 export async function launch(plan: OpenPlan) {
   if (plan.action === "url") {

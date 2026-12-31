@@ -7,6 +7,7 @@ import {
   ArrowClockwise,
   ArrowSquareOut,
   Books,
+  CornersOut,
   Cube,
   Cursor,
   Desktop,
@@ -17,6 +18,7 @@ import {
   Image as ImageIcon,
   Lamp,
   LinkSimple,
+  MagnifyingGlass,
   Monitor,
   Note,
   Plant,
@@ -26,6 +28,7 @@ import {
   Trash,
 } from "@phosphor-icons/react";
 import { ConfirmDialog } from "../../components/ui";
+import { pushToast } from "../../components/toast";
 import {
   deleteZone,
   fileThumbnail,
@@ -34,40 +37,37 @@ import {
   isDesktop,
   launch,
   movePlacements,
-  moveZone,
+  moveSection,
   openPlan,
   pickPaths,
   placePiece,
   placeShape,
   redo,
+  refreshReferences,
+  relinkReference,
   removePlacements,
+  revealPath,
   saveCamera,
+  searchObjects,
   setRotation,
   undo,
   updateObject,
   updateZone,
   StoreError,
 } from "../../domain/api";
-import type { Camera, DeskObject, OpenPlan, Placement, WorldGraph, Zone } from "../../domain/types";
+import type { Camera, DeskObject, OpenPlan, Placement, SearchHit, WorldGraph, Zone } from "../../domain/types";
+import { LayersPanel } from "./Sidebar";
 import { BoardEngine, isBuilt, pieceOf } from "./scene";
-
-const FURNITURE = [
-  { prop: "desk", title: "Desk", width: 560, height: 300, icon: Desktop },
-  { prop: "table", title: "Table", width: 460, height: 280, icon: Table },
-  { prop: "cupboard", title: "Cupboard", width: 280, height: 200, icon: Archive },
-  { prop: "shelf", title: "Shelf", width: 420, height: 180, icon: Books },
-  { prop: "chair", title: "Chair", width: 220, height: 220, icon: Armchair },
-  { prop: "lamp", title: "Lamp", width: 160, height: 160, icon: Lamp },
-  { prop: "plant", title: "Plant", width: 180, height: 180, icon: Plant },
-  { prop: "monitor", title: "Monitor", width: 320, height: 160, icon: Monitor },
-] as const;
+import { Rulers, type Guides } from "./Rulers";
+import { TOUR_KEY, TOUR_STEPS, Tour } from "./Tour";
 
 const SWATCHES = ["#ffffff", "#f6f1e8", "#e7f2ea", "#e6eef8", "#f8e8e6", "#1c1b19"];
 const COLOR_KEY = "somewhere.canvasColor";
-const VIEW_KEY = "somewhere.view";
-const GUIDE_KEY = "somewhere.guide.v1";
+const CARD_W = 200;
+const CARD_H = 240;
+const CARD_GAP = 24;
 
-type Tool = "move" | "hand" | "look";
+type Tool = "move" | "hand";
 type Sel = { kind: "item"; id: string } | { kind: "shape"; id: string };
 
 function labelFor(object: DeskObject): string {
@@ -77,7 +77,7 @@ function labelFor(object: DeskObject): string {
   if (object.kind === "note") return "Note";
   if (object.kind === "link") return "Link";
   if (isBuilt(object.prop ?? "")) return object.prop === "cupboard" ? "Cupboard" : titleCase(object.prop ?? "Object");
-  if (object.kind === "model") return "3D";
+  if (object.kind === "model") return "File";
   const name = object.fileName ?? object.path ?? "";
   const dot = name.lastIndexOf(".");
   return dot >= 0 ? name.slice(dot + 1).toUpperCase() : object.kind;
@@ -90,6 +90,15 @@ function titleCase(value: string) {
 function canOpen(object: DeskObject): boolean {
   if (object.kind === "note" || object.kind === "furniture") return false;
   return Boolean(object.path || object.url);
+}
+
+function missingCopy(object: DeskObject): string {
+  const path = object.path ?? "";
+  if (path.startsWith("/Volumes/")) {
+    const volume = path.split("/")[2];
+    return volume ? `${volume} is disconnected, or the file moved.` : "File moved or unavailable";
+  }
+  return "File moved or unavailable";
 }
 
 function directImage(path: string | null): boolean {
@@ -109,24 +118,60 @@ function readColor(): string {
   return stored && /^#[0-9a-fA-F]{6}$/.test(stored) ? stored : "#ffffff";
 }
 
-function readView(): { yaw: number; pitch: number } | null {
-  const raw = localStorage.getItem(VIEW_KEY);
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as { yaw?: number; pitch?: number };
-    if (typeof parsed.yaw !== "number" || typeof parsed.pitch !== "number") return null;
-    return { yaw: parsed.yaw, pitch: parsed.pitch };
-  } catch {
-    return null;
-  }
-}
-
 function clampPlace(value: number) {
   return Math.min(8000, Math.max(-4000, value));
 }
 
+function resized(
+  origin: { x: number; y: number; width: number; height: number; corner: "nw" | "ne" | "sw" | "se" },
+  px: number,
+  py: number,
+) {
+  const east = origin.corner === "ne" || origin.corner === "se";
+  const south = origin.corner === "sw" || origin.corner === "se";
+  const fixedX = east ? origin.x : origin.x + origin.width;
+  const fixedY = south ? origin.y : origin.y + origin.height;
+  const rawW = Math.max(1, Math.abs(px - fixedX));
+  const rawH = Math.max(1, Math.abs(py - fixedY));
+  const dragged = Math.hypot(rawW, rawH) / Math.max(1, Math.hypot(origin.width, origin.height));
+  const minScale = Math.max(96 / origin.width, 112 / origin.height);
+  const maxScale = Math.min(1600 / origin.width, 1200 / origin.height);
+  const scale = Math.min(maxScale, Math.max(minScale, dragged));
+  const width = origin.width * scale;
+  const height = origin.height * scale;
+  return {
+    x: clampPlace(east ? fixedX : fixedX - width),
+    y: clampPlace(south ? fixedY : fixedY - height),
+    width,
+    height,
+  };
+}
+
 function inside(zone: Zone, x: number, y: number) {
   return x >= zone.x && y >= zone.y && x <= zone.x + zone.width && y <= zone.y + zone.height;
+}
+
+function sectionMembers(zone: Zone, placements: Placement[], zones: Zone[]) {
+  return placements.filter((item) => item.zoneId === zone.id || ownerZone(item, zones) === zone.id);
+}
+
+function gridOrigin(cx: number, cy: number, count: number) {
+  const cols = Math.max(1, Math.min(4, count));
+  const rows = Math.max(1, Math.ceil(Math.max(count, 1) / 4));
+  const width = cols * CARD_W + (cols - 1) * CARD_GAP;
+  const height = rows * CARD_H + (rows - 1) * CARD_GAP;
+  return { x: cx - width / 2, y: cy - height / 2 };
+}
+
+function readGuides(worldId: string): Guides {
+  try {
+    const raw = localStorage.getItem(`somewhere.guides.${worldId}`);
+    const parsed = raw ? JSON.parse(raw) as Guides : null;
+    if (!parsed || !Array.isArray(parsed.x) || !Array.isArray(parsed.y)) return { x: [], y: [] };
+    return { x: parsed.x.filter((value) => Number.isFinite(value)), y: parsed.y.filter((value) => Number.isFinite(value)) };
+  } catch {
+    return { x: [], y: [] };
+  }
 }
 
 function ownerZone(placement: Placement, zones: Zone[]): string | null {
@@ -143,6 +188,7 @@ export function Board({ worldId }: { worldId: string }) {
   const graphRef = useRef<WorldGraph | null>(null);
   const cameraRef = useRef<Camera>({ x: 0, y: 0, zoom: 1.15 });
   const [graph, setGraph] = useState<WorldGraph | null>(null);
+  const [engineReady, setEngineReady] = useState(0);
   const [selected, setSelected] = useState<Sel | null>(null);
   const [renaming, setRenaming] = useState<Sel | null>(null);
   const [draft, setDraft] = useState("");
@@ -151,14 +197,21 @@ export function Board({ worldId }: { worldId: string }) {
   const [confirm, setConfirm] = useState<OpenPlan | null>(null);
   const [tool, setTool] = useState<Tool>("move");
   const [canvasColor, setCanvasColor] = useState(readColor);
-  const [objectsOpen, setObjectsOpen] = useState(false);
-  const [guide, setGuide] = useState(() => localStorage.getItem(GUIDE_KEY) !== "1");
+  const [guides, setGuides] = useState<Guides>(() => readGuides(worldId));
+  const [tour, setTour] = useState(() => localStorage.getItem(TOUR_KEY) !== "1");
+  const [tourStep, setTourStep] = useState(0);
+  const [query, setQuery] = useState("");
+  const [hits, setHits] = useState<SearchHit[]>([]);
+  const searchRef = useRef<HTMLInputElement>(null);
   const hydrated = useRef(false);
   const space = useRef(false);
   const saveTimer = useRef(0);
   const lastClick = useRef<{ id: string; at: number } | null>(null);
+  const cancelGesture = useRef<(() => void) | null>(null);
+  const selectedRef = useRef<Sel | null>(null);
   const toolRef = useRef<Tool>("move");
   toolRef.current = tool;
+  selectedRef.current = selected;
 
   function showError(reason: unknown) {
     setError(explain(reason));
@@ -175,10 +228,9 @@ export function Board({ worldId }: { worldId: string }) {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const engine = new BoardEngine(canvas);
-    const view = readView();
-    if (view) engine.setView(view.yaw, view.pitch);
     engine.setCanvasColor(readColor());
     engineRef.current = engine;
+    setEngineReady((value) => value + 1);
     const observer = new ResizeObserver(() => engine.resize());
     observer.observe(canvas);
     return () => {
@@ -192,7 +244,10 @@ export function Board({ worldId }: { worldId: string }) {
     let stop = false;
     hydrated.current = false;
     setSelected(null);
-    void refresh()
+    setGuides(readGuides(worldId));
+    void refreshReferences()
+      .catch(() => 0)
+      .then(() => refresh())
       .then((next) => {
         if (stop) return;
         cameraRef.current = next.camera;
@@ -216,41 +271,115 @@ export function Board({ worldId }: { worldId: string }) {
     engine.select(selected?.kind === "item" ? selected.id : null);
     engine.selectZone(selected?.kind === "shape" ? selected.id : null);
     let stop = false;
-    for (const placement of graph.placements) {
+    const jobs = graph.placements.flatMap((placement) => {
       const object = graph.objects.find((item) => item.id === placement.objectId);
-      if (!object) continue;
-      const piece = pieceOf(object);
-      if (piece === "model" && object.path && object.status !== "missing" && isDesktop()) {
-        engine.loadModel(placement.id, convertFileSrc(object.path));
-        continue;
-      }
-      if (isBuilt(piece)) continue;
-      void preview(object).then((image) => {
+      if (!object) return [];
+      engine.setPreview(placement.id, object.title, labelFor(object), null, object.status === "missing");
+      return [{ placement, object }];
+    });
+    let cursor = 0;
+    const worker = async () => {
+      while (!stop && cursor < jobs.length) {
+        const job = jobs[cursor];
+        cursor += 1;
+        if (!job) return;
+        const image = await preview(job.object);
         if (stop) return;
-        const flat = piece === "photo" || piece === "sticker";
-        engine.setPreview(placement.id, object.title, labelFor(object), image, object.status === "missing", flat && Boolean(image));
-      });
-    }
+        engine.setPreview(job.placement.id, job.object.title, labelFor(job.object), image, job.object.status === "missing");
+      }
+    };
+    void Promise.all([worker(), worker(), worker()]);
     return () => {
       stop = true;
     };
-  }, [graph]);
+  }, [graph, engineReady]);
+
+  useEffect(() => {
+    if (!graph) return;
+    if (localStorage.getItem("somewhere.finderSize.v1") === "1") return;
+    const grow = graph.placements.filter((placement) => {
+      const object = graph.objects.find((item) => item.id === placement.objectId);
+      if (!object) return false;
+      const piece = pieceOf(object);
+      if (isBuilt(piece) || piece === "model") return false;
+      const poster = Math.abs(placement.width - 560) < 1 && Math.abs(placement.height - 400) < 1;
+      const tiny = placement.width <= 230 && placement.height <= 230;
+      return poster || tiny;
+    });
+    if (grow.length === 0) {
+      localStorage.setItem("somewhere.finderSize.v1", "1");
+      return;
+    }
+    if (grow.length === 0) return;
+    const moves = grow.map((placement) => {
+      const cx = placement.x + placement.width / 2;
+      const cy = placement.y + placement.height / 2;
+      return { ...placement, x: cx - 100, y: cy - 120, width: 200, height: 240 };
+    });
+    let stop = false;
+    void movePlacements(worldId, moves, true)
+      .then(() => {
+        localStorage.setItem("somewhere.finderSize.v1", "1");
+        if (!stop) return refresh();
+      })
+      .catch(showError);
+    return () => {
+      stop = true;
+    };
+  }, [graph, worldId]);
+
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine || !engineReady) return;
+    engine.setTarget(cameraRef.current.x / 100, cameraRef.current.y / 100);
+    engine.setZoom(cameraRef.current.zoom);
+    engine.setCanvasColor(canvasColor);
+  }, [engineReady, canvasColor]);
 
   useEffect(() => {
     engineRef.current?.select(selected?.kind === "item" ? selected.id : null);
     engineRef.current?.selectZone(selected?.kind === "shape" ? selected.id : null);
-  }, [selected]);
+  }, [selected, engineReady]);
 
   function rememberCamera() {
     const engine = engineRef.current;
     if (!engine || !hydrated.current) return;
     cameraRef.current = { x: engine.target.x * 100, y: engine.target.z * 100, zoom: engine.zoom };
-    localStorage.setItem(VIEW_KEY, JSON.stringify({ yaw: engine.yaw, pitch: engine.pitch }));
     window.clearTimeout(saveTimer.current);
     saveTimer.current = window.setTimeout(() => {
-      void saveCamera(worldId, cameraRef.current).catch(() => undefined);
+      void saveCamera(worldId, cameraRef.current).catch(showError);
     }, 400);
   }
+
+  useEffect(() => {
+    const onFocus = () => {
+      void refreshReferences()
+        .then(() => refresh())
+        .catch(showError);
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [worldId]);
+
+  useEffect(() => {
+    const text = query.trim();
+    if (!text) {
+      setHits([]);
+      return;
+    }
+    let stop = false;
+    const timer = window.setTimeout(() => {
+      void searchObjects(text, worldId)
+        .then((next) => {
+          if (!stop) setHits(next.filter((hit) => hit.placementId));
+        })
+        .catch(showError);
+    }, 120);
+    return () => {
+      stop = true;
+      window.clearTimeout(timer);
+    };
+  }, [query, worldId]);
 
   function paint(color: string) {
     setCanvasColor(color);
@@ -268,10 +397,16 @@ export function Board({ worldId }: { worldId: string }) {
       if (event.ctrlKey || event.metaKey) {
         const before = engine.ground(event.clientX, event.clientY);
         engine.setZoom(engine.zoom * Math.exp(-event.deltaY * 0.0016));
+        engine.select(selectedRef.current?.kind === "item" ? selectedRef.current.id : null);
         const after = engine.ground(event.clientX, event.clientY);
         if (before && after) engine.nudgeTarget((before.x - after.x) / 100, (before.y - after.y) / 100);
       } else {
-        engine.nudgeTarget(event.deltaX / 100 / engine.zoom, event.deltaY / 100 / engine.zoom);
+        const rect = canvas.getBoundingClientRect();
+        const from = engine.ground(rect.left, rect.top);
+        const to = engine.ground(rect.left + 100, rect.top + 100);
+        const scaleX = from && to ? (to.x - from.x) / 100 : 1;
+        const scaleY = from && to ? (to.y - from.y) / 100 : 1;
+        engine.nudgeTarget((event.deltaX * scaleX) / 100, (event.deltaY * scaleY) / 100);
       }
       rememberCamera();
     };
@@ -288,8 +423,15 @@ export function Board({ worldId }: { worldId: string }) {
         if (event.payload.type !== "drop") return;
         const engine = engineRef.current;
         const point = engine?.ground(event.payload.position.x / window.devicePixelRatio, event.payload.position.y / window.devicePixelRatio);
-        void importReferences(worldId, event.payload.paths, (point?.x ?? 0) - 100, (point?.y ?? 0) - 66)
+        const before = new Set(graphRef.current?.placements.map((item) => item.id) ?? []);
+        const origin = gridOrigin(point?.x ?? 0, point?.y ?? 0, event.payload.paths.length);
+        void importReferences(worldId, event.payload.paths, origin.x, origin.y)
           .then(() => refresh())
+          .then((next) => {
+            const added = next.placements.filter((item) => !before.has(item.id));
+            const last = added[added.length - 1];
+            if (last) setSelected({ kind: "item", id: last.id });
+          })
           .catch(showError);
       });
       if (cancel) unlisten();
@@ -312,12 +454,19 @@ export function Board({ worldId }: { worldId: string }) {
         void (event.shiftKey ? redo(worldId) : undo(worldId)).then((changed) => {
           if (changed) return refresh();
         }).catch(showError);
-      } else if (!meta && event.key.toLowerCase() === "v") setTool("move");
+      } else if (meta && event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        searchRef.current?.focus();
+        searchRef.current?.select();
+      }       else if (!meta && event.key.toLowerCase() === "v") setTool("move");
       else if (!meta && event.key.toLowerCase() === "h") setTool("hand");
-      else if (!meta && event.key.toLowerCase() === "l") setTool("look");
       else if (event.key === "Escape") {
+        if (cancelGesture.current) {
+          cancelGesture.current();
+          cancelGesture.current = null;
+          return;
+        }
         setSelected(null);
-        setObjectsOpen(false);
       } else if (event.key === "Enter" && selected?.kind === "item") {
         const placement = graphRef.current?.placements.find((item) => item.id === selected.id);
         const object = graphRef.current?.objects.find((item) => item.id === placement?.objectId);
@@ -342,6 +491,24 @@ export function Board({ worldId }: { worldId: string }) {
         };
         next.zoneId = ownerZone(next, graphRef.current?.zones ?? []);
         void movePlacements(worldId, [next], true).then(() => refresh()).catch(showError);
+      } else if (selected?.kind === "item" && (event.key === "[" || event.key === "]")) {
+        event.preventDefault();
+        const placement = graphRef.current?.placements.find((item) => item.id === selected.id);
+        if (!placement || placement.locked) return;
+        const factor = event.key === "]" ? 1.08 : 1 / 1.08;
+        const minScale = Math.max(96 / placement.width, 112 / placement.height);
+        const maxScale = Math.min(1600 / placement.width, 1200 / placement.height);
+        const scale = Math.min(maxScale, Math.max(minScale, factor));
+        const width = placement.width * scale;
+        const height = placement.height * scale;
+        const next = {
+          ...placement,
+          x: placement.x + (placement.width - width) / 2,
+          y: placement.y + (placement.height - height) / 2,
+          width,
+          height,
+        };
+        void movePlacements(worldId, [next], true).then(() => refresh()).catch(showError);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -357,22 +524,54 @@ export function Board({ worldId }: { worldId: string }) {
     const engine = engineRef.current;
     if (!engine || !graphRef.current) return;
     canvas.setPointerCapture(event.pointerId);
+    if (event.button === 0 && toolRef.current === "move") {
+      const corner = engine.pickCorner(event.clientX, event.clientY);
+      const placement = corner ? graphRef.current.placements.find((item) => item.id === corner.id) : undefined;
+      if (corner && placement && !placement.locked) {
+        const origin = { x: placement.x, y: placement.y, width: placement.width, height: placement.height, corner: corner.corner };
+        const move = (next: PointerEvent) => {
+          const point = engine.ground(next.clientX, next.clientY);
+          if (!point) return;
+          const box = resized(origin, point.x, point.y);
+          engine.resizePlacement(corner.id, box.x, box.y, box.width, box.height);
+        };
+        const up = (next: PointerEvent) => {
+          canvas.removeEventListener("pointermove", move);
+          canvas.removeEventListener("pointerup", up);
+          cancelGesture.current = null;
+          const point = engine.ground(next.clientX, next.clientY);
+          const box = resized(origin, point?.x ?? origin.x, point?.y ?? origin.y);
+          const current = graphRef.current?.placements.find((item) => item.id === corner.id);
+          if (!current) return;
+          const moved = { ...current, ...box };
+          moved.zoneId = ownerZone(moved, graphRef.current?.zones ?? []);
+          setSelected({ kind: "item", id: corner.id });
+          void movePlacements(worldId, [moved], true).then(() => refresh()).catch(showError);
+        };
+        cancelGesture.current = () => {
+          canvas.removeEventListener("pointermove", move);
+          canvas.removeEventListener("pointerup", up);
+          engine.resizePlacement(corner.id, origin.x, origin.y, origin.width, origin.height);
+        };
+        canvas.addEventListener("pointermove", move);
+        canvas.addEventListener("pointerup", up);
+        return;
+      }
+    }
     const picked = event.button === 0 ? engine.pick(event.clientX, event.clientY) : null;
     const zoneId = !picked && event.button === 0 ? engine.pickZone(event.clientX, event.clientY) : null;
     const mode = toolRef.current;
-    const orbit = event.button === 2 || (mode === "look" && event.button === 0 && !space.current);
-    const pan = !orbit && (event.button === 1 || space.current || mode === "hand" || (!picked && !zoneId));
-    const id = !orbit && !pan ? picked : null;
-    const shapeId = !orbit && !pan && !id ? zoneId : null;
+    const pan = event.button === 1 || space.current || mode === "hand" || (!picked && !zoneId);
+    const id = !pan ? picked : null;
+    const shapeId = !pan && !id ? zoneId : null;
     const ground = engine.ground(event.clientX, event.clientY);
     const placement = id ? graphRef.current.placements.find((item) => item.id === id) : undefined;
     const zone = shapeId ? graphRef.current.zones.find((item) => item.id === shapeId) : undefined;
-    const children = zone ? graphRef.current.placements.filter((item) => ownerZone(item, graphRef.current?.zones ?? []) === zone.id) : [];
+    const children = zone ? sectionMembers(zone, graphRef.current.placements, graphRef.current.zones) : [];
     const drag = {
       id,
       shapeId,
       pan,
-      orbit,
       moved: false,
       x: event.clientX,
       y: event.clientY,
@@ -387,12 +586,6 @@ export function Board({ worldId }: { worldId: string }) {
     const move = (next: PointerEvent) => {
       if (Math.hypot(next.clientX - drag.x, next.clientY - drag.y) > 4) drag.moved = true;
       if (!drag.moved) return;
-      if (drag.orbit) {
-        engine.orbit(next.clientX - drag.x, next.clientY - drag.y);
-        drag.x = next.clientX;
-        drag.y = next.clientY;
-        return;
-      }
       if (drag.pan || (!drag.id && !drag.shapeId)) {
         engine.setTarget(drag.targetX, drag.targetZ);
         const now = engine.ground(next.clientX, next.clientY);
@@ -419,7 +612,8 @@ export function Board({ worldId }: { worldId: string }) {
     const up = (next: PointerEvent) => {
       canvas.removeEventListener("pointermove", move);
       canvas.removeEventListener("pointerup", up);
-      if (drag.orbit || drag.pan || (!drag.id && !drag.shapeId)) {
+      cancelGesture.current = null;
+      if (drag.pan || (!drag.id && !drag.shapeId)) {
         if (!drag.moved && drag.pan && mode === "move") setSelected(null);
         rememberCamera();
         return;
@@ -461,8 +655,7 @@ export function Board({ worldId }: { worldId: string }) {
           z: item.z,
           zoneId: drag.shapeId,
         }));
-        void moveZone(drag.shapeId, x, y)
-          .then(() => (moves.length ? movePlacements(worldId, moves, true) : undefined))
+        void moveSection(drag.shapeId, x, y, moves)
           .then(() => refresh())
           .catch(showError);
         return;
@@ -476,6 +669,16 @@ export function Board({ worldId }: { worldId: string }) {
       setSelected({ kind: "item", id: drag.id });
       void movePlacements(worldId, [moved], true).then(() => refresh()).catch(showError);
     };
+    cancelGesture.current = () => {
+      canvas.removeEventListener("pointermove", move);
+      canvas.removeEventListener("pointerup", up);
+      if (drag.id) engine.move(drag.id, drag.originX, drag.originY);
+      if (drag.shapeId) {
+        engine.moveZone(drag.shapeId, drag.originX, drag.originY);
+        for (const child of drag.children) engine.move(child.id, child.x, child.y);
+      }
+      engine.setTarget(drag.targetX, drag.targetZ);
+    };
     canvas.addEventListener("pointermove", move);
     canvas.addEventListener("pointerup", up);
   }
@@ -484,7 +687,14 @@ export function Board({ worldId }: { worldId: string }) {
     if (!canOpen(object)) return;
     setError(null);
     try {
-      const plan = await openPlan(object.id);
+      await refreshReferences();
+      await refresh();
+      const latest = graphRef.current?.objects.find((item) => item.id === object.id) ?? object;
+      if (latest.status === "missing") {
+        showError(new StoreError("missing", missingCopy(latest)));
+        return;
+      }
+      const plan = await openPlan(latest.id);
       if (plan.action === "confirm-app") {
         setConfirm(plan);
         return;
@@ -501,14 +711,69 @@ export function Board({ worldId }: { worldId: string }) {
       if (sel.kind === "shape") await deleteZone(sel.id);
       else await removePlacements([sel.id]);
       await refresh();
+      if (sel.kind === "item") {
+        pushToast("Removed from board", {
+          label: "Undo",
+          run: () => {
+            void undo(worldId).then(() => refresh()).catch(showError);
+          },
+        });
+      }
     } catch (reason) {
       showError(reason);
     }
   }
 
-  function spot() {
+  async function locateFile(object: DeskObject) {
+    try {
+      const paths = await pickPaths("Locate file");
+      const path = paths[0];
+      if (!path) return;
+      const previous = object.path;
+      await relinkReference(object.id, path);
+      await refresh();
+      pushToast(previous ? `Relinked from ${previous.split(/[/\\]/).pop()} to ${path.split(/[/\\]/).pop()}` : "File located", {
+        label: "Undo",
+        run: () => {
+          void undo(worldId).then(() => refresh()).catch(showError);
+        },
+      });
+    } catch (reason) {
+      showError(reason);
+    }
+  }
+
+  async function revealObject(object: DeskObject) {
+    if (!object.path) return;
+    try {
+      await refreshReferences();
+      const latest = (await refresh()).objects.find((item) => item.id === object.id) ?? object;
+      if (!latest.path || latest.status === "missing") {
+        showError(new StoreError("missing", missingCopy(latest)));
+        return;
+      }
+      await revealPath(latest.path);
+    } catch (reason) {
+      showError(reason);
+    }
+  }
+
+  function revealPlacement(id: string) {
     const engine = engineRef.current;
-    return { x: engine ? engine.target.x * 100 : 0, y: engine ? engine.target.z * 100 : 0 };
+    if (!engine) return;
+    if (!engine.inView(id)) {
+      engine.focus(id);
+      rememberCamera();
+    }
+  }
+
+  function spot() {
+    return engineRef.current?.viewCenter() ?? { x: 0, y: 0 };
+  }
+
+  function saveGuides(next: Guides) {
+    setGuides(next);
+    localStorage.setItem(`somewhere.guides.${worldId}`, JSON.stringify(next));
   }
 
   async function addFiles() {
@@ -518,26 +783,17 @@ export function Board({ worldId }: { worldId: string }) {
       const paths = await pickPaths("Add file shortcuts");
       if (paths.length === 0) return;
       const { x, y } = spot();
-      await importReferences(worldId, paths, x - 100, y - 66);
-      await refresh();
+      const origin = gridOrigin(x, y, paths.length);
+      const before = new Set(graphRef.current?.placements.map((item) => item.id) ?? []);
+      await importReferences(worldId, paths, origin.x, origin.y);
+      const next = await refresh();
+      const added = next.placements.filter((item) => !before.has(item.id));
+      const last = added[added.length - 1];
+      if (last) setSelected({ kind: "item", id: last.id });
     } catch (reason) {
       showError(reason);
     } finally {
       setBusy(false);
-    }
-  }
-
-  async function addFurniture(prop: (typeof FURNITURE)[number]["prop"]) {
-    const piece = FURNITURE.find((item) => item.prop === prop);
-    if (!piece) return;
-    const { x, y } = spot();
-    setObjectsOpen(false);
-    setError(null);
-    try {
-      await placePiece(worldId, "furniture", piece.title, prop, null, x - piece.width / 2, y - piece.height / 2, piece.width, piece.height);
-      await refresh();
-    } catch (reason) {
-      showError(reason);
     }
   }
 
@@ -550,26 +806,9 @@ export function Board({ worldId }: { worldId: string }) {
       if (!path) return;
       const name = path.split(/[/\\]/).pop()?.replace(/\.[^.]+$/, "") || "Sticker";
       const { x, y } = spot();
-      await placePiece(worldId, "surface", name, "sticker", path, x - 110, y - 110, 220, 220);
+      const id = await placePiece(worldId, "surface", name, "sticker", path, x - CARD_W / 2, y - CARD_H / 2, CARD_W, CARD_H);
       await refresh();
-    } catch (reason) {
-      showError(reason);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function addModel() {
-    setBusy(true);
-    setError(null);
-    try {
-      const paths = await pickPaths("Choose a 3D object", ["glb", "gltf"]);
-      const path = paths[0];
-      if (!path) return;
-      const name = path.split(/[/\\]/).pop()?.replace(/\.(glb|gltf)$/i, "") || "Object";
-      const { x, y } = spot();
-      await placePiece(worldId, "model", name, "model", path, x - 160, y - 160, 320, 320);
-      await refresh();
+      setSelected({ kind: "item", id });
     } catch (reason) {
       showError(reason);
     } finally {
@@ -611,24 +850,96 @@ export function Board({ worldId }: { worldId: string }) {
   }
 
   const zones = graph?.zones ?? [];
-  const loose = (graph?.placements ?? []).filter((placement) => !ownerZone(placement, zones));
-  const cursor = tool === "hand" ? "cursor-grab" : tool === "look" ? "cursor-move" : "cursor-default";
+  const loose = (graph?.placements ?? []).filter((placement) => !zones.some((zone) => sectionMembers(zone, graph?.placements ?? [], zones).some((item) => item.id === placement.id)));
+  const cursor = tool === "hand" ? "cursor-grab" : "cursor-default";
+  const selectedPlacement = selected?.kind === "item" ? graph?.placements.find((item) => item.id === selected.id) : undefined;
+  const selectedObject = selectedPlacement ? graph?.objects.find((item) => item.id === selectedPlacement.objectId) : undefined;
+  const empty = Boolean(graph && graph.placements.length === 0 && graph.zones.length === 0);
+
+  function finishTour() {
+    localStorage.setItem(TOUR_KEY, "1");
+    setTour(false);
+  }
 
   return (
-    <div className="fixed inset-0 flex bg-[#f5f5f5] text-[#1e1e1e]">
-      <aside className="flex w-[248px] shrink-0 flex-col border-r border-[#e6e6e6] bg-[#f5f5f5]">
-        <div className="flex h-14 items-center gap-2.5 border-b border-[#e6e6e6] px-3">
-          <SomewhereMark />
-          <span className="font-serif text-[26px] leading-none tracking-[-0.03em]">Somewhere</span>
-        </div>
-        <div className="flex h-9 items-center px-3 text-[11px] font-medium uppercase tracking-[0.08em] text-[#6b6b6b]">Layers</div>
-        <ul className="min-h-0 flex-1 overflow-auto px-1.5 pb-3">
+    <div className="fixed inset-0 bg-[#f5f5f5] text-[#1e1e1e]">
+      <div data-tour="canvas" className="absolute inset-0">
+        <canvas
+          ref={canvasRef}
+          tabIndex={0}
+          className={`absolute inset-0 h-full w-full touch-none ${cursor}`}
+          aria-label="Canvas. Click to select. Drag to move. Drag a white corner to resize. Double-click a file to open it."
+          onPointerDown={onPointerDown}
+          onContextMenu={(event) => event.preventDefault()}
+        />
+        <Rulers engineRef={engineRef} guides={guides} onGuides={saveGuides} />
+        <LayersPanel
+          onReplay={() => {
+            setTourStep(0);
+            setTour(true);
+          }}
+          search={
+            <label className="mx-2 mb-2 flex h-8 items-center gap-2 rounded-md bg-white/10 px-2">
+              <MagnifyingGlass size={13} weight="bold" className="shrink-0 text-[#8e8e93]" />
+              <input
+                ref={searchRef}
+                value={query}
+                placeholder="Find on board"
+                aria-label="Find on board"
+                className="min-w-0 flex-1 bg-transparent text-[12px] text-white outline-none placeholder:text-[#8e8e93]"
+                onChange={(event) => setQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    setQuery("");
+                    setHits([]);
+                    canvasRef.current?.focus();
+                  } else if (event.key === "Enter") {
+                    const hit = hits[0];
+                    if (!hit?.placementId) return;
+                    setSelected({ kind: "item", id: hit.placementId });
+                    engineRef.current?.focus(hit.placementId);
+                    rememberCamera();
+                  }
+                }}
+              />
+            </label>
+          }
+        >
+        {query.trim() ? (
+          <ul className="px-1.5 pb-1" aria-label="Search results">
+            {hits.length === 0 ? (
+              <li className="px-2 py-2 text-[12px] text-[#8e8e93]">No matches on this board.</li>
+            ) : (
+              hits.map((hit) => (
+                <li key={`${hit.objectId}-${hit.placementId}`}>
+                  <button
+                    type="button"
+                    className="flex w-full flex-col rounded-md px-2 py-1.5 text-left hover:bg-white/10"
+                    onClick={() => {
+                      if (!hit.placementId) return;
+                      setSelected({ kind: "item", id: hit.placementId });
+                      engineRef.current?.focus(hit.placementId);
+                      rememberCamera();
+                    }}
+                  >
+                    <span className="truncate text-[12px]">{hit.title}</span>
+                    <span className="truncate text-[11px] text-[#8e8e93]">
+                      {[hit.fileName, hit.zoneLabel, hit.path].filter(Boolean).join(" · ")}
+                    </span>
+                  </button>
+                </li>
+              ))
+            )}
+          </ul>
+        ) : (
+        <ul className="px-1.5 pb-1">
           {zones.length === 0 && loose.length === 0 ? (
-            <li className="px-2 py-2 text-[12px] leading-5 text-[#6b6b6b]">Nothing on the canvas yet.</li>
+            <li className="px-2 py-2 text-[12px] leading-5 text-[#8e8e93]">Nothing on the canvas yet.</li>
           ) : (
             <>
               {zones.map((zone) => {
-                const children = (graph?.placements ?? []).filter((placement) => ownerZone(placement, zones) === zone.id);
+                const children = sectionMembers(zone, graph?.placements ?? [], zones);
                 return (
                   <li key={zone.id}>
                     <LayerRow
@@ -669,21 +980,20 @@ export function Board({ worldId }: { worldId: string }) {
                               draft={draft}
                               canOpen={canOpen(object)}
                               onDraft={setDraft}
-                              onSelect={() => {
-                                setSelected({ kind: "item", id: placement.id });
-                                engineRef.current?.focus(placement.id);
-                                rememberCamera();
-                              }}
-                              onRename={() => {
-                                setSelected({ kind: "item", id: placement.id });
-                                setRenaming({ kind: "item", id: placement.id });
-                                setDraft(object.title);
-                              }}
-                              onCommit={() => void commitName({ kind: "item", id: placement.id })}
-                              onCancel={() => setRenaming(null)}
-                              onOpen={() => void openObject(object)}
-                              onRemove={() => void removeSelected({ kind: "item", id: placement.id })}
-                            />
+                      onSelect={() => {
+                        setSelected({ kind: "item", id: placement.id });
+                        revealPlacement(placement.id);
+                      }}
+                      onRename={() => {
+                        setSelected({ kind: "item", id: placement.id });
+                        setRenaming({ kind: "item", id: placement.id });
+                        setDraft(object.title);
+                      }}
+                      onCommit={() => void commitName({ kind: "item", id: placement.id })}
+                      onCancel={() => setRenaming(null)}
+                      onOpen={() => void openObject(object)}
+                      onRemove={() => void removeSelected({ kind: "item", id: placement.id })}
+                    />
                           </li>
                         );
                       })}
@@ -707,8 +1017,7 @@ export function Board({ worldId }: { worldId: string }) {
                       onDraft={setDraft}
                       onSelect={() => {
                         setSelected({ kind: "item", id: placement.id });
-                        engineRef.current?.focus(placement.id);
-                        rememberCamera();
+                        revealPlacement(placement.id);
                       }}
                       onRename={() => {
                         setSelected({ kind: "item", id: placement.id });
@@ -726,52 +1035,57 @@ export function Board({ worldId }: { worldId: string }) {
             </>
           )}
         </ul>
-      </aside>
-      <div className="relative min-w-0 flex-1">
-        <canvas
-          ref={canvasRef}
-          className={`absolute inset-0 h-full w-full touch-none ${cursor}`}
-          aria-label="Canvas. Drag to move things on the floor. Double-click a file to open it."
-          onPointerDown={onPointerDown}
-          onContextMenu={(event) => event.preventDefault()}
-        />
+        )}
+        </LayersPanel>
+        {empty ? (
+          <div className="pointer-events-none absolute inset-0 z-[5] grid place-items-center">
+            <div className="pointer-events-auto flex max-w-sm flex-col items-center gap-3 rounded-2xl border border-[#e6e6e6] bg-white/95 px-6 py-5 text-center shadow-sm">
+              <button type="button" className="h-10 rounded-lg bg-[#1e1e1e] px-4 text-[14px] font-medium text-white" onClick={() => void addFiles()}>
+                Add files…
+              </button>
+              <p className="text-[13px] leading-5 text-[#6b6b6b]">Or drag files here from Finder. Your originals stay in Finder.</p>
+            </div>
+          </div>
+        ) : null}
+        {selectedObject ? (
+          <div className="absolute bottom-16 left-1/2 z-20 flex max-w-[min(520px,calc(100%-32px))] -translate-x-1/2 items-center gap-2 rounded-lg border border-[#e6e6e6] bg-white px-3 py-2 text-[12px] shadow-sm" aria-live="polite">
+            <span className="min-w-0 truncate font-medium">{selectedObject.title}</span>
+            <span className="text-[#6b6b6b]">{selectedObject.status === "missing" ? missingCopy(selectedObject) : labelFor(selectedObject)}</span>
+            {selectedObject.status === "missing" ? (
+              <button type="button" className="rounded-md bg-[#1e1e1e] px-2 py-1 text-white" onClick={() => void locateFile(selectedObject)}>
+                Locate file…
+              </button>
+            ) : (
+              <>
+                {canOpen(selectedObject) ? (
+                  <button type="button" className="rounded-md px-2 py-1 hover:bg-[#f2f2f2]" onClick={() => void openObject(selectedObject)}>Open</button>
+                ) : null}
+                {selectedObject.path ? (
+                  <button type="button" className="rounded-md px-2 py-1 hover:bg-[#f2f2f2]" onClick={() => void revealObject(selectedObject)}>Reveal in Finder</button>
+                ) : null}
+              </>
+            )}
+            <button type="button" className="rounded-md px-2 py-1 hover:bg-[#f2f2f2]" onClick={() => selected && void removeSelected(selected)}>
+              Remove from board
+            </button>
+          </div>
+        ) : null}
         {error ? (
-          <p role="alert" className="absolute left-4 top-4 flex max-w-sm items-start gap-3 rounded-lg border border-[#e6e6e6] bg-white px-3 py-2 text-[13px] text-[#9F2F2D] shadow-sm">
+          <p role="alert" className="absolute left-[292px] top-8 z-20 flex max-w-sm items-start gap-3 rounded-lg border border-[#e6e6e6] bg-white px-3 py-2 text-[13px] text-[#9F2F2D] shadow-sm">
             <span>{error}</span>
             <button type="button" className="text-[#6b6b6b]" aria-label="Dismiss" onClick={() => setError(null)}>×</button>
           </p>
         ) : null}
-        {guide ? (
-          <div className="absolute left-4 top-4 w-[280px] rounded-lg border border-[#e6e6e6] bg-white p-3 shadow-sm">
-            <p className="text-[13px] font-medium">A canvas for your files</p>
-            <ul className="mt-2 space-y-1.5 text-[12px] leading-5 text-[#4a4a4a]">
-              <li>Double-click a file to open it. It stays on your Mac.</li>
-              <li>Move drags on the floor. Hand slides the board. Look tilts it, then stops.</li>
-              <li>A shape is a section. Name it, then drop files and objects inside.</li>
-              <li>Double-click a layer name to rename it.</li>
-            </ul>
-            <button
-              type="button"
-              className="mt-3 h-8 rounded-md bg-[#0d99ff] px-3 text-[12px] font-medium text-white"
-              onClick={() => {
-                localStorage.setItem(GUIDE_KEY, "1");
-                setGuide(false);
-              }}
-            >
-              Got it
-            </button>
-          </div>
-        ) : null}
         <div className="absolute bottom-4 left-1/2 flex -translate-x-1/2 items-center gap-0.5 rounded-lg border border-[#e6e6e6] bg-white p-1 shadow-sm">
           <Tip label="Move (V)" active={tool === "move"} onClick={() => setTool("move")}><Cursor size={16} weight="bold" /></Tip>
           <Tip label="Hand (H)" active={tool === "hand"} onClick={() => setTool("hand")}><Hand size={16} weight="bold" /></Tip>
-          <Tip label="Look (L). Tilt stops before it flips." active={tool === "look"} onClick={() => setTool("look")}><Cube size={16} weight="bold" /></Tip>
+          <Tip label="Fit board" onClick={() => { engineRef.current?.fit(graphRef.current?.placements ?? []); rememberCamera(); }}><CornersOut size={16} weight="bold" /></Tip>
           <span className="mx-1 h-5 w-px bg-[#e6e6e6]" />
-          <Tip label="Add a file shortcut" disabled={busy} onClick={() => void addFiles()}><FilePlus size={16} weight="bold" /></Tip>
+          <span data-tour="add" className="contents">
+            <Tip label="Add a file shortcut" disabled={busy} onClick={() => void addFiles()}><FilePlus size={16} weight="bold" /></Tip>
+          </span>
           <Tip label="Add a sticker" disabled={busy} onClick={() => void addSticker()}><Sticker size={16} weight="bold" /></Tip>
           <Tip label="Add a section" onClick={() => void addShape()}><Square size={16} weight="bold" /></Tip>
-          <Tip label="Desk, shelf, chair, and more" active={objectsOpen} onClick={() => setObjectsOpen((open) => !open)}><Archive size={16} weight="bold" /></Tip>
-          <Tip label="Add your own 3D file" disabled={busy} onClick={() => void addModel()}><Cube size={16} weight="bold" /></Tip>
           <span className="mx-1 h-5 w-px bg-[#e6e6e6]" />
           <div className="flex items-center gap-1 px-1" role="group" aria-label="Canvas color">
             {SWATCHES.map((color) => (
@@ -791,25 +1105,23 @@ export function Board({ worldId }: { worldId: string }) {
           <span className="mx-1 h-5 w-px bg-[#e6e6e6]" />
           <Tip label="Undo" disabled={!graph?.canUndo} onClick={() => void undo(worldId).then(() => refresh()).catch(showError)}><ArrowCounterClockwise size={16} weight="bold" /></Tip>
           <Tip label="Redo" disabled={!graph?.canRedo} onClick={() => void redo(worldId).then(() => refresh()).catch(showError)}><ArrowClockwise size={16} weight="bold" /></Tip>
-          {objectsOpen ? (
-            <div className="absolute bottom-12 left-1/2 grid w-[280px] -translate-x-1/2 grid-cols-4 gap-1 rounded-lg border border-[#e6e6e6] bg-white p-2 shadow-sm">
-              {FURNITURE.map((piece) => {
-                const Icon = piece.icon;
-                return (
-                  <button key={piece.prop} type="button" className="flex h-14 flex-col items-center justify-center gap-1 rounded-md text-[11px] hover:bg-[#f2f2f2]" onClick={() => void addFurniture(piece.prop)}>
-                    <Icon size={16} weight="bold" />
-                    {piece.title}
-                  </button>
-                );
-              })}
-            </div>
-          ) : null}
         </div>
       </div>
+      {tour ? (
+        <Tour
+          step={tourStep}
+          onBack={() => setTourStep((current) => Math.max(0, current - 1))}
+          onNext={() => {
+            if (tourStep >= TOUR_STEPS - 1) finishTour();
+            else setTourStep((current) => current + 1);
+          }}
+          onSkip={finishTour}
+        />
+      ) : null}
       <ConfirmDialog
         open={confirm !== null}
         title="Open this application?"
-        body={confirm ? `${confirm.title} will launch outside the canvas. The file stays where it is.` : ""}
+        body={confirm ? `${confirm.title} will launch from ${confirm.target}. Cancel leaves it closed. The file stays where it is.` : ""}
         confirmLabel="Open"
         onClose={() => setConfirm(null)}
         onConfirm={() => {
@@ -856,13 +1168,13 @@ function LayerRow({
   onRemove: () => void;
 }) {
   return (
-    <div className={`group flex h-7 items-center gap-1 rounded-md pr-1 ${nested ? "ml-4" : ""} ${selected ? "bg-[#0d99ff] text-white" : "text-[#1e1e1e] hover:bg-[#ebebeb]"}`}>
+    <div className={`group flex h-7 items-center gap-1 rounded-md pr-1 ${nested ? "ml-4" : ""} ${selected ? "bg-white/20 text-white" : "text-[#f2f2f2] hover:bg-white/10"}`}>
       <span className="grid w-6 shrink-0 place-items-center">{icon}</span>
       {renaming ? (
         <input
           autoFocus
           value={draft}
-          aria-label={`Rename ${name}`}
+          aria-label={`Rename board label ${name}`}
           className="h-5 min-w-0 flex-1 rounded-sm bg-white px-1 text-[12px] text-[#1e1e1e] outline outline-1 outline-[#0d99ff]"
           onChange={(event) => onDraft(event.target.value)}
           onBlur={onCommit}
@@ -887,26 +1199,11 @@ function LayerRow({
         </button>
       ) : null}
       {selected && !renaming ? (
-        <button type="button" title="Take off canvas" aria-label={`Take ${name} off the canvas`} className="grid h-6 w-6 place-items-center" onClick={onRemove}>
+        <button type="button" title="Remove from board" aria-label={`Remove ${name} from board`} className="grid h-6 w-6 place-items-center" onClick={onRemove}>
           <Trash size={13} weight="bold" />
         </button>
       ) : null}
     </div>
-  );
-}
-
-function SomewhereMark() {
-  return (
-    <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true">
-      <rect width="22" height="22" rx="5" fill="#1C1B19" />
-      <rect x="3.2" y="4" width="15.6" height="14" rx="1.6" fill="#F6F1E8" />
-      <rect x="4.6" y="6.2" width="7.2" height="8.2" rx="0.8" fill="#FFFFFF" />
-      <rect x="5.4" y="7" width="5.6" height="3.4" rx="0.4" fill="#1F6C9F" />
-      <rect x="5.4" y="11" width="4.4" height="0.7" rx="0.3" fill="#1C1B19" />
-      <rect x="5.4" y="12.2" width="3" height="0.7" rx="0.3" fill="#C6C0B8" />
-      <rect x="12.4" y="8.4" width="5.2" height="6.2" rx="0.8" fill="#E6EEF8" />
-      <circle cx="15" cy="11.2" r="1.3" fill="#1F6C9F" />
-    </svg>
   );
 }
 

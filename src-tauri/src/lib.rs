@@ -2,7 +2,7 @@ mod db;
 mod error;
 
 use db::{
-    CameraDto, Db, Manifest, NewWorld, OpenPlan, PlacementMove, SearchHit, StorageInfo, WorldGraph,
+    CameraDto, Db, Manifest, NewWorld, OpenPlan, PlaceEntry, PlacementMove, SearchHit, StorageInfo, WorldGraph,
     WorldSummary,
 };
 use error::CommandError;
@@ -30,6 +30,16 @@ fn storage_info(db: State<Db>) -> StorageInfo {
 #[tauri::command]
 fn list_worlds(db: State<Db>) -> Result<Vec<WorldSummary>, CommandError> {
     db::list_worlds(&*lock(&db)?)
+}
+
+#[tauri::command]
+fn active_world(db: State<Db>) -> Result<Option<String>, CommandError> {
+    db::active_world(&*lock(&db)?)
+}
+
+#[tauri::command]
+fn set_active_world(db: State<Db>, world_id: String) -> Result<(), CommandError> {
+    db::set_active_world(&*lock(&db)?, &world_id)
 }
 
 #[tauri::command]
@@ -223,6 +233,17 @@ fn move_zone(db: State<Db>, zone_id: String, x: f64, y: f64) -> Result<(), Comma
 }
 
 #[tauri::command]
+fn move_section(
+    db: State<Db>,
+    zone_id: String,
+    x: f64,
+    y: f64,
+    moves: Vec<PlacementMove>,
+) -> Result<(), CommandError> {
+    db::move_section(&*lock(&db)?, &zone_id, x, y, moves)
+}
+
+#[tauri::command]
 fn export_world(db: State<Db>, world_id: String) -> Result<Manifest, CommandError> {
     db::export_world(&*lock(&db)?, &world_id)
 }
@@ -260,11 +281,25 @@ fn set_rotation(db: State<Db>, object_id: String, rotation: f64) -> Result<(), C
 
 #[tauri::command]
 fn file_thumbnail(db: State<Db>, path: String) -> Result<String, CommandError> {
-    let cache = std::path::Path::new(&db.path)
+    let cache = thumb_cache(&db);
+    db::file_thumbnail(&*lock(&db)?, &path, &cache)
+}
+
+#[tauri::command]
+fn list_place(place: String) -> Result<Vec<PlaceEntry>, CommandError> {
+    db::list_place(&place)
+}
+
+#[tauri::command]
+fn peek_thumbnail(db: State<Db>, path: String) -> Result<String, CommandError> {
+    db::peek_thumbnail(&path, &thumb_cache(&db))
+}
+
+fn thumb_cache(db: &State<Db>) -> std::path::PathBuf {
+    std::path::Path::new(&db.path)
         .parent()
         .unwrap_or(std::path::Path::new("."))
-        .join("thumbs");
-    db::file_thumbnail(&*lock(&db)?, &path, &cache)
+        .join("thumbs")
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -287,6 +322,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             storage_info,
             list_worlds,
+            active_world,
+            set_active_world,
             create_world,
             get_world,
             save_camera,
@@ -314,12 +351,15 @@ pub fn run() {
             delete_zone,
             place_shape,
             move_zone,
+            move_section,
             export_world,
             import_world,
             open_plan,
             place_piece,
             set_rotation,
-            file_thumbnail
+            file_thumbnail,
+            list_place,
+            peek_thumbnail
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

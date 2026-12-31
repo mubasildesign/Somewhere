@@ -14,7 +14,7 @@ pub struct Db {
 }
 
 const CARD_W: f64 = 200.0;
-const CARD_H: f64 = 132.0;
+const CARD_H: f64 = 240.0;
 const COLORS: &[&str] = &["bone", "blue", "green", "yellow", "red"];
 const ICONS: &[&str] = &[
     "desk", "book", "shield", "bag", "seminar", "pencil", "image", "stack", "ticket", "bed",
@@ -294,6 +294,26 @@ enum Hist {
         after: ObjectText,
     },
     Lock { id: String, before: bool, after: bool },
+    Turn { object_id: String, before: f64, after: f64 },
+    ZoneName { zone_id: String, before: String, after: String },
+    Relink {
+        object_id: String,
+        before_path: String,
+        after_path: String,
+        before_kind: String,
+        after_kind: String,
+        before_hint: Option<String>,
+        after_hint: Option<String>,
+    },
+    SectionMove {
+        zone_id: String,
+        before_x: f64,
+        before_y: f64,
+        after_x: f64,
+        after_y: f64,
+        before: Vec<Geom>,
+        after: Vec<Geom>,
+    },
 }
 
 fn app(code: &str, message: &str, retryable: bool) -> CommandError {
@@ -325,8 +345,42 @@ pub fn open(path: &Path) -> Result<Connection, CommandError> {
         })?;
     }
     let conn = Connection::open(path).map_err(sql_err)?;
+    conn.busy_timeout(std::time::Duration::from_millis(3000))
+        .map_err(sql_err)?;
+    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")
+        .map_err(sql_err)?;
+    backup_before_migrate(&conn, path)?;
     init(&conn, true)?;
     Ok(conn)
+}
+
+fn schema_version(conn: &Connection) -> i64 {
+    conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap_or(0)
+}
+
+fn backup_before_migrate(conn: &Connection, path: &Path) -> Result<(), CommandError> {
+    let version = schema_version(conn);
+    if version == 0 || version >= 3 {
+        return Ok(());
+    }
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .map_err(sql_err)?;
+    let stamp = now().replace(':', "-");
+    let dest = path.with_file_name(format!("somewhere-before-v{version}-{stamp}.sqlite"));
+    std::fs::copy(path, &dest).map_err(|err| {
+        eprintln!("somewhere backup: {err}");
+        app(
+            "sqlite",
+            "Somewhere could not save a backup before updating the board. The board was left unchanged.",
+            true,
+        )
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -394,6 +448,50 @@ fn migrate(conn: &Connection) -> Result<(), CommandError> {
         .map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
     }
+    let version: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    if version < 3 {
+        let tx = conn.unchecked_transaction().map_err(sql_err)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS app_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );",
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
+            params![now()],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+    }
+    Ok(())
+}
+
+pub fn active_world(conn: &Connection) -> Result<Option<String>, CommandError> {
+    conn.query_row(
+        "SELECT value FROM app_state WHERE key = 'active_world'",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(sql_err)
+}
+
+pub fn set_active_world(conn: &Connection, world_id: &str) -> Result<(), CommandError> {
+    require_world(conn, world_id)?;
+    conn.execute(
+        "INSERT INTO app_state (key, value) VALUES ('active_world', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![world_id],
+    )
+    .map_err(sql_err)?;
     Ok(())
 }
 
@@ -953,6 +1051,68 @@ fn apply_hist(conn: &Connection, hist: &Hist, forward: bool) -> Result<(), Comma
             )
             .map_err(sql_err)?;
         }
+        Hist::Turn { object_id, before, after } => {
+            let rotation = if forward { *after } else { *before };
+            conn.execute(
+                "UPDATE objects SET rotation = ?1, updated_at = ?2 WHERE id = ?3",
+                params![rotation, now(), object_id],
+            )
+            .map_err(sql_err)?;
+        }
+        Hist::ZoneName { zone_id, before, after } => {
+            let label = if forward { after } else { before };
+            conn.execute("UPDATE zones SET label = ?1 WHERE id = ?2", params![label, zone_id])
+                .map_err(sql_err)?;
+        }
+        Hist::Relink {
+            object_id,
+            before_path,
+            after_path,
+            before_kind,
+            after_kind,
+            before_hint,
+            after_hint,
+        } => {
+            let path = if forward { after_path } else { before_path };
+            let kind = if forward { after_kind } else { before_kind };
+            let hint = if forward { after_hint } else { before_hint };
+            let status = if Path::new(path).exists() { "present" } else { "missing" };
+            conn.execute(
+                "UPDATE file_refs SET path = ?1, identity_hint = ?2, status = ?3 WHERE object_id = ?4",
+                params![path, hint, status, object_id],
+            )
+            .map_err(sql_err)?;
+            conn.execute(
+                "UPDATE objects SET kind = ?1, updated_at = ?2 WHERE id = ?3",
+                params![kind, now(), object_id],
+            )
+            .map_err(sql_err)?;
+        }
+        Hist::SectionMove {
+            zone_id,
+            before_x,
+            before_y,
+            after_x,
+            after_y,
+            before,
+            after,
+        } => {
+            let (x, y, rows) = if forward {
+                (*after_x, *after_y, after)
+            } else {
+                (*before_x, *before_y, before)
+            };
+            conn.execute("UPDATE zones SET x = ?1, y = ?2 WHERE id = ?3", params![x, y, zone_id])
+                .map_err(sql_err)?;
+            for geom in rows {
+                let zone = live_zone(conn, geom.zone_id.as_deref())?;
+                conn.execute(
+                    "UPDATE placements SET x=?1, y=?2, width=?3, height=?4, z=?5, zone_id=?6 WHERE id=?7",
+                    params![geom.x, geom.y, geom.width, geom.height, geom.z, zone, geom.id],
+                )
+                .map_err(sql_err)?;
+            }
+        }
     }
     Ok(())
 }
@@ -1004,33 +1164,66 @@ fn refresh_world_files(conn: &Connection, world_id: &str) -> Result<(), CommandE
     Ok(())
 }
 
+fn unique_identity_match(path: &str, hint: &Option<String>) -> Option<String> {
+    let hint = hint.as_ref()?;
+    let parent = Path::new(path).parent()?;
+    if !parent.is_dir() {
+        return None;
+    }
+    let mut found = None;
+    let entries = std::fs::read_dir(parent).ok()?;
+    for entry in entries {
+        let entry = entry.ok()?;
+        let candidate = entry.path();
+        if !candidate.is_file() {
+            continue;
+        }
+        if identity_hint(&candidate).as_ref() != Some(hint) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(candidate.to_string_lossy().to_string());
+    }
+    found
+}
+
 pub fn refresh_references(conn: &Connection) -> Result<usize, CommandError> {
     let mut stmt = conn
-        .prepare("SELECT object_id, path, status FROM file_refs")
+        .prepare("SELECT object_id, path, status, identity_hint FROM file_refs")
         .map_err(sql_err)?;
     let rows = stmt
         .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
         })
         .map_err(sql_err)?;
     let mut updates = Vec::new();
     for row in rows {
-        let (id, path, status) = row.map_err(sql_err)?;
-        let next = if Path::new(&path).exists() {
-            "present"
-        } else {
-            "missing"
-        };
-        if next != status {
-            updates.push((next.to_string(), id));
+        let (id, path, status, hint) = row.map_err(sql_err)?;
+        if Path::new(&path).exists() {
+            if status != "present" {
+                updates.push((id, path, "present".to_string()));
+            }
+            continue;
+        }
+        if let Some(next_path) = unique_identity_match(&path, &hint) {
+            updates.push((id, next_path, "present".to_string()));
+        } else if status != "missing" {
+            updates.push((id, path, "missing".to_string()));
         }
     }
     let count = updates.len();
     with_tx(conn, |tx| {
-        for (status, id) in &updates {
+        for (id, path, status) in &updates {
             tx.execute(
-                "UPDATE file_refs SET status = ?1 WHERE object_id = ?2",
-                params![status, id],
+                "UPDATE file_refs SET path = ?1, status = ?2 WHERE object_id = ?3",
+                params![path, status, id],
             )
             .map_err(sql_err)?;
         }
@@ -1964,16 +2157,92 @@ pub fn set_rotation(conn: &Connection, object_id: &str, rotation: f64) -> Result
     if !rotation.is_finite() || rotation.abs() > 1_000.0 {
         return Err(app("range", "That turn is outside the range this canvas can store.", false));
     }
-    let changed = conn
-        .execute(
+    let before: Option<f64> = conn
+        .query_row("SELECT rotation FROM objects WHERE id = ?1", params![object_id], |row| row.get(0))
+        .optional()
+        .map_err(sql_err)?;
+    let Some(before) = before else {
+        return Err(app("not_found", "That item is no longer stored.", false));
+    };
+    let world_id: Option<String> = conn
+        .query_row(
+            "SELECT world_id FROM placements WHERE object_id = ?1 ORDER BY id LIMIT 1",
+            params![object_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    with_tx(conn, |tx| {
+        tx.execute(
             "UPDATE objects SET rotation = ?1, updated_at = ?2 WHERE id = ?3",
             params![rotation, now(), object_id],
         )
         .map_err(sql_err)?;
-    if changed == 0 {
-        return Err(app("not_found", "That item is no longer stored.", false));
+        if let Some(world_id) = &world_id {
+            push_event(
+                tx,
+                world_id,
+                &Hist::Turn {
+                    object_id: object_id.to_string(),
+                    before,
+                    after: rotation,
+                },
+                false,
+            )?;
+        }
+        Ok(())
+    })
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceEntry {
+    pub name: String,
+    pub path: String,
+    pub kind: String,
+}
+
+fn home_dir() -> Result<PathBuf, CommandError> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+        .ok_or_else(|| app("desktop", "Somewhere could not find your home folder.", false))
+}
+
+pub fn list_place(place: &str) -> Result<Vec<PlaceEntry>, CommandError> {
+    let folder = match place {
+        "desktop" => "Desktop",
+        "documents" => "Documents",
+        "downloads" => "Downloads",
+        _ => return Err(app("bad_input", "Choose Desktop, Documents, or Downloads.", false)),
+    };
+    let dir = home_dir()?.join(folder);
+    if !dir.is_dir() {
+        return Err(app("missing", "That folder is not on this Mac.", false));
     }
-    Ok(())
+    let mut entries = Vec::new();
+    let read = std::fs::read_dir(&dir).map_err(|_| app("desktop", "Somewhere could not open that folder.", true))?;
+    for item in read.flatten() {
+        if entries.len() >= 400 {
+            break;
+        }
+        let path = item.path();
+        let name = item.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name == "Icon\r" {
+            continue;
+        }
+        entries.push(PlaceEntry {
+            name,
+            path: path.to_string_lossy().to_string(),
+            kind: detect_kind(&path).to_string(),
+        });
+    }
+    entries.sort_by(|a, b| {
+        let folders = (b.kind == "folder").cmp(&(a.kind == "folder"));
+        folders.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    entries.truncate(80);
+    Ok(entries)
 }
 
 pub fn file_thumbnail(conn: &Connection, path: &str, cache_dir: &Path) -> Result<String, CommandError> {
@@ -1989,6 +2258,24 @@ pub fn file_thumbnail(conn: &Connection, path: &str, cache_dir: &Path) -> Result
     if known.is_none() || !file.exists() || file.is_dir() {
         return Ok(String::new());
     }
+    thumbnail_for(&file, cache_dir)
+}
+
+pub fn peek_thumbnail(path: &str, cache_dir: &Path) -> Result<String, CommandError> {
+    let file = absolute_path(path)?;
+    if !file.exists() || file.is_dir() {
+        return Ok(String::new());
+    }
+    let canonical = file.canonicalize().unwrap_or(file.clone());
+    let home = home_dir()?;
+    let home_root = home.canonicalize().unwrap_or(home);
+    if !canonical.starts_with(&home_root) {
+        return Ok(String::new());
+    }
+    thumbnail_for(&canonical, cache_dir)
+}
+
+fn thumbnail_for(file: &Path, cache_dir: &Path) -> Result<String, CommandError> {
     let ext = file
         .extension()
         .and_then(|item| item.to_str())
@@ -2025,7 +2312,7 @@ pub fn file_thumbnail(conn: &Connection, path: &str, cache_dir: &Path) -> Result
         .args(["-t", "-s", "512", "-o"])
         .arg(&dir)
         .arg("--")
-        .arg(&file)
+        .arg(file)
         .output();
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
@@ -2150,30 +2437,57 @@ pub fn relink_reference(conn: &Connection, object_id: &str, path: String) -> Res
             false,
         ));
     }
-    let found: Option<String> = conn
+    let previous: Option<(String, Option<String>, String)> = conn
         .query_row(
-            "SELECT object_id FROM file_refs WHERE object_id = ?1",
+            "SELECT f.path, f.identity_hint, o.kind FROM file_refs f JOIN objects o ON o.id = f.object_id WHERE f.object_id = ?1",
+            params![object_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let Some((before_path, before_hint, before_kind)) = previous else {
+        return Err(app("not_found", "That item is not a file reference.", false));
+    };
+    let kind = detect_kind(&file).to_string();
+    let hint = identity_hint(&file);
+    let after_path = file.to_string_lossy().to_string();
+    let world_id: Option<String> = conn
+        .query_row(
+            "SELECT world_id FROM placements WHERE object_id = ?1 ORDER BY id LIMIT 1",
             params![object_id],
             |row| row.get(0),
         )
         .optional()
         .map_err(sql_err)?;
-    if found.is_none() {
-        return Err(app("not_found", "That item is not a file reference.", false));
-    }
-    let kind = detect_kind(&file);
-    let hint = identity_hint(&file);
-    conn.execute(
-        "UPDATE file_refs SET path=?1, platform=?2, identity_hint=?3, status='present' WHERE object_id=?4",
-        params![file.to_string_lossy().to_string(), std::env::consts::OS, hint, object_id],
-    )
-    .map_err(sql_err)?;
-    conn.execute(
-        "UPDATE objects SET kind=?1, updated_at=?2 WHERE id=?3",
-        params![kind, now(), object_id],
-    )
-    .map_err(sql_err)?;
-    Ok(())
+    with_tx(conn, |tx| {
+        tx.execute(
+            "UPDATE file_refs SET path=?1, platform=?2, identity_hint=?3, status='present' WHERE object_id=?4",
+            params![after_path, std::env::consts::OS, hint, object_id],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "UPDATE objects SET kind=?1, updated_at=?2 WHERE id=?3",
+            params![kind, now(), object_id],
+        )
+        .map_err(sql_err)?;
+        if let Some(world_id) = &world_id {
+            push_event(
+                tx,
+                world_id,
+                &Hist::Relink {
+                    object_id: object_id.to_string(),
+                    before_path,
+                    after_path: after_path.clone(),
+                    before_kind,
+                    after_kind: kind.clone(),
+                    before_hint,
+                    after_hint: hint.clone(),
+                },
+                false,
+            )?;
+        }
+        Ok(())
+    })
 }
 
 pub fn place_object(conn: &Connection, object_id: &str, world_id: &str, x: f64, y: f64) -> Result<String, CommandError> {
@@ -2577,16 +2891,37 @@ pub fn update_zone(
     let label = clean_line(&label, 80, "The room name")?;
     check_color(&color)?;
     check_icon(&icon)?;
-    let changed = conn
-        .execute(
+    let previous: Option<(String, String)> = conn
+        .query_row(
+            "SELECT label, world_id FROM zones WHERE id = ?1",
+            params![zone_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let Some((before, world_id)) = previous else {
+        return Err(app("not_found", "That room is no longer on the desk.", false));
+    };
+    with_tx(conn, |tx| {
+        tx.execute(
             "UPDATE zones SET label=?1, color=?2, icon=?3 WHERE id=?4",
             params![label, color, icon, zone_id],
         )
         .map_err(sql_err)?;
-    if changed == 0 {
-        return Err(app("not_found", "That room is no longer on the desk.", false));
-    }
-    Ok(())
+        if before != label {
+            push_event(
+                tx,
+                &world_id,
+                &Hist::ZoneName {
+                    zone_id: zone_id.to_string(),
+                    before,
+                    after: label.clone(),
+                },
+                false,
+            )?;
+        }
+        Ok(())
+    })
 }
 
 pub fn place_shape(
@@ -2625,15 +2960,85 @@ pub fn place_shape(
 }
 
 pub fn move_zone(conn: &Connection, zone_id: &str, x: f64, y: f64) -> Result<(), CommandError> {
+    move_section(conn, zone_id, x, y, Vec::new())
+}
+
+pub fn move_section(
+    conn: &Connection,
+    zone_id: &str,
+    x: f64,
+    y: f64,
+    moves: Vec<PlacementMove>,
+) -> Result<(), CommandError> {
     check_coord(x, "A section")?;
     check_coord(y, "A section")?;
-    let changed = conn
-        .execute("UPDATE zones SET x=?1, y=?2 WHERE id=?3", params![x, y, zone_id])
+    let previous: Option<(f64, f64, String)> = conn
+        .query_row(
+            "SELECT x, y, world_id FROM zones WHERE id = ?1",
+            params![zone_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
         .map_err(sql_err)?;
-    if changed == 0 {
+    let Some((before_x, before_y, world_id)) = previous else {
         return Err(app("not_found", "That section is no longer on the canvas.", false));
+    };
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    for movement in &moves {
+        check_coord(movement.x, "A placement")?;
+        check_coord(movement.y, "A placement")?;
+        check_size(movement.width, movement.height, 48.0, 36.0)?;
+        let current = read_placement(conn, &movement.id)?;
+        if current.world_id != world_id {
+            return Err(app("bad_input", "That placement belongs to another desk.", false));
+        }
+        before.push(Geom {
+            id: current.id.clone(),
+            x: current.x,
+            y: current.y,
+            width: current.width,
+            height: current.height,
+            z: current.z,
+            zone_id: current.zone_id.clone(),
+        });
+        after.push(Geom {
+            id: movement.id.clone(),
+            x: movement.x,
+            y: movement.y,
+            width: movement.width,
+            height: movement.height,
+            z: movement.z,
+            zone_id: movement.zone_id.clone(),
+        });
     }
-    Ok(())
+    with_tx(conn, |tx| {
+        tx.execute("UPDATE zones SET x=?1, y=?2 WHERE id=?3", params![x, y, zone_id])
+            .map_err(sql_err)?;
+        for geom in &after {
+            let zone = live_zone(tx, geom.zone_id.as_deref())?;
+            tx.execute(
+                "UPDATE placements SET x=?1, y=?2, width=?3, height=?4, z=?5, zone_id=?6 WHERE id=?7",
+                params![geom.x, geom.y, geom.width, geom.height, geom.z, zone, geom.id],
+            )
+            .map_err(sql_err)?;
+        }
+        push_event(
+            tx,
+            &world_id,
+            &Hist::SectionMove {
+                zone_id: zone_id.to_string(),
+                before_x,
+                before_y,
+                after_x: x,
+                after_y: y,
+                before,
+                after,
+            },
+            false,
+        )?;
+        Ok(())
+    })
 }
 
 pub fn delete_zone(conn: &Connection, zone_id: &str) -> Result<(), CommandError> {
@@ -2969,5 +3374,118 @@ mod tests {
         let hits = search_objects(&conn, "Passport".into(), Some(world_id)).unwrap();
         assert_eq!(hits[0].title, "Passport");
         assert!(hits.iter().any(|hit| hit.snippet.contains("Navy cover")));
+    }
+
+    #[test]
+    fn active_world_survives_without_webview_storage() {
+        let conn = memory();
+        let world_id = create_world(&conn, note_world()).unwrap();
+        set_active_world(&conn, &world_id).unwrap();
+        assert_eq!(active_world(&conn).unwrap().as_deref(), Some(world_id.as_str()));
+    }
+
+    #[test]
+    fn rotation_and_section_rename_undo() {
+        let conn = memory();
+        let world_id = create_world(&conn, note_world()).unwrap();
+        let before = get_world(&conn, &world_id).unwrap();
+        set_rotation(&conn, &before.objects[0].id, 1.2).unwrap();
+        update_zone(&conn, &before.zones[0].id, "Studio".into(), "bone".into(), "desk".into()).unwrap();
+        let graph = get_world(&conn, &world_id).unwrap();
+        assert!((graph.objects[0].rotation - 1.2).abs() < 0.001);
+        assert_eq!(graph.zones[0].label, "Studio");
+        undo(&conn, &world_id).unwrap();
+        undo(&conn, &world_id).unwrap();
+        let restored = get_world(&conn, &world_id).unwrap();
+        assert!((restored.objects[0].rotation - 0.0).abs() < 0.001);
+        assert_eq!(restored.zones[0].label, "Desk");
+    }
+
+    #[test]
+    fn section_move_undo_restores_the_section_and_its_contents() {
+        let conn = memory();
+        let world_id = create_world(&conn, note_world()).unwrap();
+        let graph = get_world(&conn, &world_id).unwrap();
+        let placement = &graph.placements[0];
+        move_section(
+            &conn,
+            &graph.zones[0].id,
+            80.0,
+            90.0,
+            vec![PlacementMove {
+                id: placement.id.clone(),
+                x: 160.0,
+                y: 190.0,
+                width: placement.width,
+                height: placement.height,
+                z: placement.z,
+                zone_id: placement.zone_id.clone(),
+            }],
+        )
+        .unwrap();
+        undo(&conn, &world_id).unwrap();
+        let restored = get_world(&conn, &world_id).unwrap();
+        assert!((restored.zones[0].x - 40.0).abs() < 0.01);
+        assert!((restored.placements[0].x - 120.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn rename_follows_only_a_unique_identity_match() {
+        let conn = memory();
+        let world_id = create_world(&conn, note_world()).unwrap();
+        let dir = std::env::temp_dir().join(format!("somewhere-follow-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("proposal.pdf");
+        std::fs::write(&file, b"same-bytes").unwrap();
+        let stamp = |path: &std::path::Path| {
+            let status = std::process::Command::new("touch")
+                .args(["-t", "202601011200.00", path.to_str().unwrap()])
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        stamp(&file);
+        import_references(&conn, &world_id, vec![file.to_string_lossy().to_string()], 40.0, 40.0).unwrap();
+        let renamed = dir.join("proposal-final.pdf");
+        std::fs::rename(&file, &renamed).unwrap();
+        refresh_references(&conn).unwrap();
+        let graph = get_world(&conn, &world_id).unwrap();
+        let imported = graph.objects.iter().find(|object| object.path.is_some()).unwrap();
+        assert_eq!(imported.status, "present");
+        assert_eq!(imported.path.as_deref(), Some(renamed.to_string_lossy().as_ref()));
+        let moved = dir.join("proposal-moved.pdf");
+        let twin = dir.join("proposal-copy.pdf");
+        std::fs::rename(&renamed, &moved).unwrap();
+        std::fs::copy(&moved, &twin).unwrap();
+        stamp(&moved);
+        stamp(&twin);
+        refresh_references(&conn).unwrap();
+        let after = get_world(&conn, &world_id).unwrap();
+        let still = after.objects.iter().find(|object| object.id == imported.id).unwrap();
+        assert_eq!(still.status, "missing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relink_undo_restores_the_previous_path() {
+        let conn = memory();
+        let world_id = create_world(&conn, note_world()).unwrap();
+        let dir = std::env::temp_dir().join(format!("somewhere-relink-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("one.pdf");
+        let second = dir.join("two.pdf");
+        std::fs::write(&first, b"one").unwrap();
+        std::fs::write(&second, b"two").unwrap();
+        import_references(&conn, &world_id, vec![first.to_string_lossy().to_string()], 40.0, 40.0).unwrap();
+        let graph = get_world(&conn, &world_id).unwrap();
+        let imported = graph.objects.iter().find(|object| object.path.is_some()).unwrap();
+        relink_reference(&conn, &imported.id, second.to_string_lossy().to_string()).unwrap();
+        undo(&conn, &world_id).unwrap();
+        let restored = get_world(&conn, &world_id).unwrap();
+        let object = restored.objects.iter().find(|item| item.id == imported.id).unwrap();
+        assert_eq!(object.path.as_deref(), Some(first.to_string_lossy().as_ref()));
+        assert!(first.exists());
+        assert!(second.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
